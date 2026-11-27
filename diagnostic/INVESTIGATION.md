@@ -257,6 +257,17 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - **Complete QI IID inventory** (16): Device1-5,7,9, base Device, Device8 `{9218E6BB-F944-4F7E-A75C-B1B2C7B701F3}`, Device10 `{517F8718-AA66-49F9-B02B-A7AB89C06031}`, ID3D12Object, ID3D12DeviceConfiguration, DRED1, and 3 unknown/private IIDs (`FFFFFFFF-335A-4BC5-9DE9-43D8FB7777AE`, `DE18EF3A-2089-4936-A3F3-EC787AC6A40D`, `8F1C0E3C-FAE3-4A82-B098-BFE1708207FF`).
 - **Verified instrumentation bug**: `kDeviceIIDs` had wrong GUID bytes for Device6/8/10 (SDK 10.0.26100.0). Real Device8/10 were queried but misclassified as generic IIDs; no `qi.new_device_iid` detail (vt/CL[5]/CL1[51] module owners) was captured. Install probe also used wrong IIDs, so "absent at install" is not proven for real 6/8/10.
 
+## Repro 2026-11-27 20:10:27 local (Device6/8/10 patched, creation path still bypassed)
+
+- **Artifacts**: `d3d12_proxy.log`, `d3d12_crash_summaries.log`, `CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **20:10:18, 20:10:18, 20:10:26**. Application Error 1000 at **20:10:28** (per user report).
+- **CrashReport.xml**: same fatal signature (`0x887a0006` / `0x887a0005`, `STACK_HASH 0xe7a0669b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances`. VRAM 4,246,052,864 / 7,645,167,616 - not exhausted.
+- **Counters**: `cmdListCreate=1 cmdListCreate1=0 cmdListPatch=1 cmdListReset=0 cmdListSetPSO=0 cmdListTracked=1 execUntrackedSamples=1435 cl1Patched=1 qiCalls=294547 qiNewIids=21`.
+- **Device install (corrected IIDs)**: `ifaces=ID3D12Device,ID3D12Device1,ID3D12Device2,ID3D12Device3,ID3D12Device4,ID3D12Device5,ID3D12Device6,ID3D12Device7,ID3D12Device8,ID3D12Device9,ID3D12Device10 vt=00007FFAD900D8F0 vtMod=D3D12Core.dll CreateCommandList=00007FFADA3D64A0 clMod=d3d12.dll cl1Patched=1`.
+- **QI/device details**: real Device6/8/10/11/12/13/14 seen. Durable `qi.device_iid` details show all these interfaces share `vt=00007FFAD900D8F0 vtMod=D3D12Core.dll`, `CL[5]=00007FFADA3D64A0 mod=d3d12.dll`. CL1[51] is `d3d12.dll` for Device4+ (hooked) and `D3D12Core.dll` for Device1-3 (expected; CreateCommandList1 not present). Capture-time read-only probes confirm same for Device6/8/10/11/12/13/14: all `CL[5]/CL1[51] mod=d3d12.dll`.
+- **DRED**: nodes 110-117 incomplete at `BeginCommandList(46)` (rawLast=0); no draw-level boundary in this capture. All DRED cmdLists: `vt=00007FFAD9190210 vtMod=D3D12Core.dll Reset=00007FFAD8FEF560 mod=D3D12Core.dll SetPSO=00007FFAD8FF1400 mod=D3D12Core.dll`, `pso_state=not_tracked tracked_total=1`.
+- **Conclusion (evidence-backed)**: Device6/8/10/11-14 are present and their CreateCommandList/CreateCommandList1 vtable slots are hooked by our wrapper. Real game cmdLists still bypass these hooks entirely (`execUntrackedSamples=1435`, create/reset/setPSO near zero). The creation path is **not** through public device CreateCommandList/CreateCommandList1 slots on any observed device interface. Next question must identify the actual creation/ownership path for D3D12Core cmdList vtable `...0210`.
+
 ## Observation-only build deployed (post-19:55:18)
 
 - Corrected Device6/8/10 IIDs to SDK 10.0.26100.0. Added Device11-14 as known-device recognition for observation only (no install probe/patch).
@@ -266,13 +277,14 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 
 ## Status
 
-- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. Draw-level DRED boundaries visible in most captures; 19:55:18 had BeginCommandList-stuck incomplete nodes.
-- **Confirmed**: tracking gap is systemic. Executed/DRED cmdLists are D3D12Core.dll objects (`vtMod=D3D12Core.dll`, Reset/SetPSO in D3D12Core.dll), not intercepted by current hooks; execUntrackedSamples high, create/reset/setPSO near zero.
-- **Confirmed**: FH6 queried real Device8 and Device10 IIDs. Their CL/CL1 slot ownership is **unknown until next observation-only capture** due to prior IID-constant bug.
-- **Not confirmed**: Device8/10 (or any other interface) is the cmdList creation path; root cause; last incomplete draw is boundary only.
+- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. Draw-level DRED boundaries visible in most captures; some captures show BeginCommandList-stuck incomplete nodes.
+- **Confirmed**: tracking gap is systemic. Executed/DRED cmdLists are D3D12Core.dll objects (e.g. `vt=...0210 vtMod=D3D12Core.dll`, Reset/SetPSO in D3D12Core.dll), not intercepted by current hooks; `execUntrackedSamples` high, create/reset/setPSO near zero.
+- **Confirmed (20:10:27)**: With correct IIDs, Device6/8/10/11-14 are present and share device vtable `...D8F0` in D3D12Core.dll. Their `CreateCommandList[5]` and `CreateCommandList1[51]` slots point to our `d3d12.dll` hooks. FH6 still does not create real game cmdLists through these slots. The public device CreateCommandList/CreateCommandList1 path is ruled out for observed interfaces.
+- **Not confirmed**: actual cmdList creation/ownership path for D3D12Core cmdList vtable `...0210`; root cause; last incomplete draw is boundary only.
 
 ## Next actionable steps
 
-1. **Next capture with observation-only build**: inspect `qi.seen_device_iids` / `qi.device_iid[n]` and `device.capture_probe` lines. Determine if Device8/10/11-14 CL[5]/CL1[51] point into `d3d12.dll` (wrapper) or `D3D12Core.dll`/other. Do not patch yet.
-2. **Correlate passively**: compare device CL slot owners with DRED cmdList vtable module (`D3D12Core.dll ...0210` family). If a queried device interface exposes CL creation in D3D12Core and is unpatched, that is the verified interception candidate.
-3. **Only after verification**: patch the specific verified creation path, confirm `cmdListCreate/Create1/Reset/SetPSO` counters rise and DRED cmdLists become tracked, then add PSO correlation.
+1. **Identify actual cmdList creation path (observation-first)**: determine how D3D12Core cmdList objects with vtable `...0210` are created. Candidates to verify with runtime evidence: internal D3D12Core creation not going through device vtable slots; command list creation via private/undocumented interface; command lists returned through another API/object. Do not add speculative hooks.
+2. **Durable first-hit evidence**: persist `cmdList.patch`/first-create details (cmdList ptr, vt, vtMod, Reset/SetPSO mods, initialPSO) to crash summary/log-once durable file so the single tracked creation is not lost to ring buffer.
+3. **Passive vtable correlation**: at capture, read-only dump key vtable slot owners for a DRED cmdList vtable (already partially logged: Reset/SetPSO) and compare with any patched cmdList vtable. If different vtable families, confirms separate creation class.
+4. **Only after creation path is verified**: add minimal interception, confirm counters/tracking rise, then correlate `last_pso -> PSO metadata/shaders` across captures.
