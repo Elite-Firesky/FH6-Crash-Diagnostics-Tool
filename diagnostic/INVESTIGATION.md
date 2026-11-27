@@ -432,6 +432,27 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 4. DRED-to-submit correlation remains intact - **CONFIRMED**.
 5. No material instrumentation regression - **INCONCLUSIVE** (same DEVICE_HUNG signature; instrumentation overhead bounded).
 
+## Investigation objective (refined)
+
+- Stop trying to catch the crash; start trying to explain **why the GPU cannot complete the work it was given**.
+- Preserve the current working diagnostic build (commit `499a945`, deployed `d3d12.dll` 9:55:15 PM 2026-11-27). No architectural changes. No destabilization of PSO map/submit correlation/DRED path.
+
+## Boundary PSO recurrence table
+
+| Capture | Bucket | DRED node | Boundary op | Selected submit (exec/qseq/batch/qpc) | submit_pso | submit_pso_lookup | VS hash:size | PS hash:size | Topo/RTV/DSV/Samp/Flags | Notes |
+|---|---|---|---:|---|---|---|---|---|---|---|
+| 2026-11-27 21:52:32 | `[HUNG] Frame::Apply\|RenderMode::World\|RenderOpaque\|Track\|Presentation11::TrackPresentation11::RenderModelInstances\|Model Instances` | 56 | `DrawIndexedInstanced(4)` idx 203 (last 202) | 49492 / 47122 / 24 / 844731449245 | `000001DAA278F150` (createQpc 843355892470) | hit | `83d8633a3f7d2070c722e4abaf3b9cf7:18024` | `608307d0dc7ffeb89e9389ab30fdba09:11748` | TRIANGLE RTV8[26,24,30,42,29,28,42,42] DSV20 samp1,0 flags0x0 | **CONFIRMED**. Live PSO stale by post-submit Reset; submit snapshot preserved. Same PSO in matches [1],[2]. Not declared root cause. |
+| 2026-11-27 21:36:31 | same bucket family | 60 | `DrawIndexedInstanced(4)` idx 230 (last 229) | 294506 / 279633 / 27 / 835122292289 | `0000023646871440` | miss (pre-Phase4A map gap) | UNKNOWN | UNKNOWN | UNKNOWN | **CONFIRMED** pointer+correlation; metadata unresolved in that build. |
+| 2026-11-27 21:15:57 | same bucket family | 56 | `DrawIndexedInstanced(4)` idx 109 (last 108) | 71342 / 68507 / 25 / 822773962138 | UNKNOWN | n/a (pre-Phase3) | UNKNOWN | UNKNOWN | UNKNOWN | Live PSO overwritten by reuse; no submit-time snapshot in that build. |
+
+### Recurrence rules
+
+- Record every crash: selected boundary PSO, VS hash, PS hash, RT formats, DSV, topology, sample, flags, DRED context, bucket, lookup hit/miss, ambiguity.
+- Distinguish **recurring** vs **one-off** PSOs/shader pairs. Do not declare culprit on correlation alone.
+- If same VS/PS pair repeatedly appears at incomplete draw boundary: investigate that shader pair / pipeline config.
+- If different PSOs appear: investigate shared pipeline state, resource hazards, synchronization, or driver interactions.
+- Keep PSO map/submit correlation/DRED instrumentation stable (`psoMapFullEvict=0`, `psoLookupMisses=0` target).
+
 ## Status
 
 - **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. DRED boundaries captured; not root cause.
