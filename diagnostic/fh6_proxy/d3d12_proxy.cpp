@@ -958,6 +958,17 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         (unsigned long long)g_qiNewIids.load(std::memory_order_relaxed));
 
     Log("device.install %s", g_installSummary[0] ? g_installSummary : "(not_set)");
+    {
+        std::vector<GUID> iids;
+        AcquireSRWLockShared(&g_seenIidLock);
+        iids = g_seenIids;
+        ReleaseSRWLockShared(&g_seenIidLock);
+        Log("qi.seen_iids count=%llu", (unsigned long long)iids.size());
+        for (size_t qi = 0; qi < iids.size(); qi++) {
+            char gs[64]; GuidToStr(iids[qi], gs, sizeof(gs));
+            Log("qi.iid[%llu]=%s", (unsigned long long)qi, gs);
+        }
+    }
 
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1), (void**)&dred1)) && dred1) {
@@ -1217,6 +1228,21 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
                 char line2[1280];
                 int n2 = snprintf(line2, sizeof(line2), "  device.install %s\r\n", g_installSummary);
                 if (n2 > 0) { DWORD wr2 = 0; WriteFile(hf, line2, (DWORD)n2, &wr2, nullptr); }
+            }
+            {
+                std::vector<GUID> iids;
+                AcquireSRWLockShared(&g_seenIidLock);
+                iids = g_seenIids;
+                ReleaseSRWLockShared(&g_seenIidLock);
+                char line3[256];
+                int n3 = snprintf(line3, sizeof(line3), "  qi.seen_iids count=%llu\r\n", (unsigned long long)iids.size());
+                if (n3 > 0) { DWORD wr3 = 0; WriteFile(hf, line3, (DWORD)n3, &wr3, nullptr); }
+                for (size_t qi = 0; qi < iids.size(); qi++) {
+                    char gs[64]; GuidToStr(iids[qi], gs, sizeof(gs));
+                    char line4[256];
+                    int n4 = snprintf(line4, sizeof(line4), "  qi.iid[%llu]=%s\r\n", (unsigned long long)qi, gs);
+                    if (n4 > 0) { DWORD wr4 = 0; WriteFile(hf, line4, (DWORD)n4, &wr4, nullptr); }
+                }
             }
             CloseHandle(hf);
         }
