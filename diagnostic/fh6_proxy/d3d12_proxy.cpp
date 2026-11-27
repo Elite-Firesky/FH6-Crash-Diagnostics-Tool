@@ -334,7 +334,17 @@ static OrigMap g_mCreateGPS, g_mCreateCPS, g_mCreatePS, g_mCreateLib, g_mLoadGPS
 static OrigMap g_mCreateCommandList, g_mCreateCommandList1, g_mCLReset, g_mCLSetPipelineState;
 static OrigMap g_mQI;
 
-struct CmdListState { void* lastPSO = nullptr; uint64_t setCount = 0; uint64_t resetCount = 0; };
+struct CmdListState {
+    void* vtable = nullptr;
+    int type = -1;
+    char riid[64] = {};
+    void* lastPSO = nullptr;
+    uint64_t setCount = 0;
+    uint64_t resetCount = 0;
+    uint64_t createQpc = 0;
+    uint64_t lastResetQpc = 0;
+    uint64_t lastSetPsoQpc = 0;
+};
 static std::unordered_map<void*, CmdListState> g_cmdListState;
 static SRWLOCK g_cmdListStateLock = SRWLOCK_INIT;
 static std::atomic<uint64_t> g_cmdListCreateHits{0};
@@ -648,6 +658,25 @@ static void GuidToStr(REFIID riid, char* buf, size_t sz) {
         riid.Data4[0],riid.Data4[1],riid.Data4[2],riid.Data4[3],riid.Data4[4],riid.Data4[5],riid.Data4[6],riid.Data4[7]);
 }
 
+static bool IsGraphicsCommandListIID(REFIID riid) {
+    // SDK 10.0.26100.0 d3d12.h - ID3D12GraphicsCommandList .. ID3D12GraphicsCommandList10
+    static const GUID kGcl[] = {
+        {0x5b160d0f,0xac1b,0x4185,{0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55}}, // ID3D12GraphicsCommandList
+        {0x553103fb,0x1fe7,0x4557,{0xbb,0x38,0x94,0x6d,0x7d,0x0e,0x7c,0xa7}}, // ID3D12GraphicsCommandList1
+        {0x38c3e585,0xff17,0x412c,{0x91,0x50,0x4f,0xc6,0xf9,0xd7,0x2a,0x28}}, // ID3D12GraphicsCommandList2
+        {0x6fda83a7,0xb84c,0x4e38,{0x9a,0xc8,0xc7,0xbd,0x22,0x01,0x6b,0x3d}}, // ID3D12GraphicsCommandList3
+        {0x8754318e,0xd3a9,0x4541,{0x98,0xcf,0x64,0x5b,0x50,0xdc,0x48,0x74}}, // ID3D12GraphicsCommandList4
+        {0x55050859,0x4024,0x474c,{0x87,0xf5,0x64,0x72,0xea,0xee,0x44,0xea}}, // ID3D12GraphicsCommandList5
+        {0xc3827890,0xe548,0x4cfa,{0x96,0xcf,0x56,0x89,0xa9,0x37,0x0f,0x80}}, // ID3D12GraphicsCommandList6
+        {0xdd171223,0x8b61,0x4769,{0x90,0xe3,0x16,0x0c,0xcd,0xe4,0xe2,0xc1}}, // ID3D12GraphicsCommandList7
+        {0xee936ef9,0x599d,0x4d28,{0x93,0x8e,0x23,0xc4,0xad,0x05,0xce,0x51}}, // ID3D12GraphicsCommandList8
+        {0x34ed2808,0xffe6,0x4c2b,{0xb1,0x1a,0xca,0xbd,0x2b,0x0c,0x59,0xe1}}, // ID3D12GraphicsCommandList9
+        {0x7013c015,0xd161,0x4b63,{0xa0,0x8c,0x23,0x85,0x52,0xdd,0x8a,0xcc}}, // ID3D12GraphicsCommandList10
+    };
+    for (const auto& g : kGcl) if (riid == g) return true;
+    return false;
+}
+
 static const char* ModNameFromPtr(void* p, char* buf, size_t bufSz) {
     if (!p || !buf || bufSz == 0) return "(null)";
     HMODULE hm = nullptr;
@@ -780,7 +809,10 @@ static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) 
     CmdListState st = it->second;
     ReleaseSRWLockShared(&g_cmdListStateLock);
     std::string psoInfo = GetPsoInfo(st.lastPSO);
-    DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso=%p set_count=%llu reset_count=%llu", nodeIdx, cmdList, st.lastPSO, (unsigned long long)st.setCount, (unsigned long long)st.resetCount);
+    DredLogf(budget, "DRED_AB1[%u] cmdList=%p pso_state=tracked last_pso=%p set_count=%llu reset_count=%llu type=%d riid=%s createQpc=%llu lastResetQpc=%llu lastSetPsoQpc=%llu vt=%p",
+        nodeIdx, cmdList, st.lastPSO, (unsigned long long)st.setCount, (unsigned long long)st.resetCount,
+        st.type, st.riid[0] ? st.riid : "unavailable",
+        (unsigned long long)st.createQpc, (unsigned long long)st.lastResetQpc, (unsigned long long)st.lastSetPsoQpc, st.vtable);
     if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso_info=%s", nodeIdx, cmdList, psoInfo.c_str());
     else if (st.lastPSO) DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList);
 }
@@ -1437,6 +1469,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CLReset(ID3D12GraphicsCommandList* self, I
         CmdListState& st = g_cmdListState[(void*)self];
         st.lastPSO = (void*)pso;
         st.resetCount++;
+        st.lastResetQpc = QpcNow();
         g_cmdListResetHits.fetch_add(1, std::memory_order_relaxed);
         bool first=false; bool e=false; first = g_cmdListResetFirst.compare_exchange_strong(e,true);
         ReleaseSRWLockExclusive(&g_cmdListStateLock);
@@ -1454,6 +1487,7 @@ static void STDMETHODCALLTYPE Hook_CLSetPipelineState(ID3D12GraphicsCommandList*
         CmdListState& st = g_cmdListState[(void*)self];
         st.lastPSO = (void*)pso;
         st.setCount++;
+        st.lastSetPsoQpc = QpcNow();
         g_cmdListSetPsoHits.fetch_add(1, std::memory_order_relaxed);
         bool first=false; bool e=false; first = g_cmdListSetPsoFirst.compare_exchange_strong(e,true);
         ReleaseSRWLockExclusive(&g_cmdListStateLock);
@@ -1552,53 +1586,30 @@ static HRESULT STDMETHODCALLTYPE Hook_Wait(ID3D12CommandQueue* self, ID3D12Fence
 
 using PFN_CreateCommandQueue = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
 static HRESULT STDMETHODCALLTYPE Hook_QI(IUnknown* self, REFIID riid, void** ppv);
-static void PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initialPSO, const char* source) {
-    if (!cl) return;
-    g_cmdListPatchHits.fetch_add(1, std::memory_order_relaxed);
+static bool PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initialPSO, const char* source, const char* riidStr, int type) {
+    if (!cl) return false;
     void** vt = *(void***)cl;
-    if (!vt) return;
-    char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
-    void* resetFn = nullptr;
-    void* setPsoFn = nullptr;
-    bool vtReadable = IsReadable(vt, sizeof(void*) * 30);
-    ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
-    if (vtReadable) {
-        resetFn = vt[kCL_Reset];
-        setPsoFn = vt[kCL_SetPipelineState];
-        ModNameFromPtr(resetFn, rsMod, sizeof(rsMod));
-        ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
-    } else {
-        snprintf(vtMod, sizeof(vtMod), "unreadable");
-        snprintf(rsMod, sizeof(rsMod), "unavailable");
-        snprintf(spMod, sizeof(spMod), "unavailable");
+    if (!vt) return false;
+    if (!IsReadable(vt, sizeof(void*) * 30)) {
+        Log("cmdList.patch_skip cl=%p reason=vt_unreadable source=%s type=%d riid=%s", (void*)cl, source ? source : "?", type, riidStr ? riidStr : "?");
+        return false;
     }
+    char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
+    ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+    void* resetFn = vt[kCL_Reset];
+    void* setPsoFn = vt[kCL_SetPipelineState];
+    ModNameFromPtr(resetFn, rsMod, sizeof(rsMod));
+    ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
+
+    // Only patch validated graphics command lists (DIRECT/BUNDLE + known GraphicsCommandList IID).
+    // Inherited slots 10/25 are stable across GraphicsCommandList..10 (SDK 10.0.26100.0, verified).
+    g_cmdListPatchHits.fetch_add(1, std::memory_order_relaxed);
     {
         static std::atomic<uint32_t> s_clPatchLog{0};
         uint32_t n = s_clPatchLog.fetch_add(1, std::memory_order_relaxed);
-        if (n < 5) {
-            Log("cmdList.patch cl=%p vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s initialPSO=%p",
-                (void*)cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod, (void*)initialPSO);
-        }
-    }
-    // Durability-only: record first successful tracked create/patch event once. No hook behavior change.
-    if (!g_firstTrackedCmdList.ready.load(std::memory_order_acquire)) {
-        bool expected = false;
-        // Use createFirst as a simple one-shot guard for the durable record.
-        static std::atomic<bool> s_firstTrackedRecorded{false};
-        if (s_firstTrackedRecorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
-            snprintf(r.source, sizeof(r.source), "%s", source ? source : "unknown");
-            r.cmdList = (void*)cl;
-            r.vt = (void*)vt;
-            snprintf(r.vtMod, sizeof(r.vtMod), "%s", vtMod[0] ? vtMod : "unavailable");
-            r.resetFn = resetFn;
-            snprintf(r.resetMod, sizeof(r.resetMod), "%s", rsMod[0] ? rsMod : "unavailable");
-            r.setPsoFn = setPsoFn;
-            snprintf(r.setPsoMod, sizeof(r.setPsoMod), "%s", spMod[0] ? spMod : "unavailable");
-            r.initialPSO = (void*)initialPSO;
-            r.initialPsoAvailable = true; // pointer observed at patch time (may be null for CreateCommandList1/closed list)
-            r.vtReadable = vtReadable;
-            r.ready.store(true, std::memory_order_release);
+        if (n < 10) {
+            Log("cmdList.patch cl=%p vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s initialPSO=%p source=%s type=%d riid=%s",
+                (void*)cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod, (void*)initialPSO, source ? source : "?", type, riidStr ? riidStr : "?");
         }
     }
     Patch(vt, 0, (void*)Hook_QI, g_mQI); // observation only
@@ -1606,8 +1617,17 @@ static void PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initial
     Patch(vt, kCL_SetPipelineState, (void*)Hook_CLSetPipelineState, g_mCLSetPipelineState);
     AcquireSRWLockExclusive(&g_cmdListStateLock);
     CmdListState& st = g_cmdListState[(void*)cl];
+    st.vtable = (void*)vt;
+    st.type = type;
+    snprintf(st.riid, sizeof(st.riid), "%s", riidStr ? riidStr : "unavailable");
     st.lastPSO = (void*)initialPSO;
+    st.setCount = 0;
+    st.resetCount = 0;
+    st.createQpc = QpcNow();
+    st.lastResetQpc = 0;
+    st.lastSetPsoQpc = 0;
     ReleaseSRWLockExclusive(&g_cmdListStateLock);
+    return true;
 }
 
 using PFN_CreateCommandList = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
@@ -1627,9 +1647,13 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList(ID3D12Device* self, UINT
             resetFn = vt[kCL_Reset]; setPsoFn = vt[kCL_SetPipelineState];
             ModNameFromPtr(resetFn, rsMod, sizeof(rsMod)); ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
         }
-        Log("cmdList.create source=CreateCommandList riid=%s type=%d nodeMask=%u initialPSO=%p cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s",
-            riidStr, (int)type, (unsigned)nodeMask, (void*)initialState, cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod);
-        // Durability-only first-hit record. Do NOT patch returned cmdlist until interface/layout validated.
+        bool isGraphics = (type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_BUNDLE) && IsGraphicsCommandListIID(riid);
+        Log("cmdList.create source=CreateCommandList riid=%s type=%d nodeMask=%u initialPSO=%p cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s graphics=%u",
+            riidStr, (int)type, (unsigned)nodeMask, (void*)initialState, cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod, isGraphics ? 1u : 0u);
+        bool patched = false;
+        if (isGraphics) {
+            patched = PatchCommandList((ID3D12CommandList*)cl, initialState, "CreateCommandList", riidStr, (int)type);
+        }
         bool expected = false;
         if (g_firstCreateRecorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
@@ -1643,7 +1667,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList(ID3D12Device* self, UINT
             r.resetFn = resetFn; snprintf(r.resetMod, sizeof(r.resetMod), "%s", rsMod);
             r.setPsoFn = setPsoFn; snprintf(r.setPsoMod, sizeof(r.setPsoMod), "%s", spMod);
             r.initialPSO = (void*)initialState; r.initialPsoAvailable = true;
-            r.vtReadable = vtReadable; r.patchedObject = false;
+            r.vtReadable = vtReadable; r.patchedObject = patched;
             r.ready.store(true, std::memory_order_release);
         }
         g_cmdListCreateFirst.store(true, std::memory_order_relaxed);
@@ -1667,9 +1691,13 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList1(ID3D12Device* self, UIN
             resetFn = vt[kCL_Reset]; setPsoFn = vt[kCL_SetPipelineState];
             ModNameFromPtr(resetFn, rsMod, sizeof(rsMod)); ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
         }
-        Log("cmdList.create source=CreateCommandList1 riid=%s type=%d nodeMask=%u flags=0x%x cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s",
-            riidStr, (int)type, (unsigned)nodeMask, (unsigned)flags, cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod);
-        // Durability-only first-hit record. Do NOT patch returned cmdlist until interface/layout validated.
+        bool isGraphics = (type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_BUNDLE) && IsGraphicsCommandListIID(riid);
+        Log("cmdList.create source=CreateCommandList1 riid=%s type=%d nodeMask=%u flags=0x%x cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s graphics=%u",
+            riidStr, (int)type, (unsigned)nodeMask, (unsigned)flags, cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod, isGraphics ? 1u : 0u);
+        bool patched = false;
+        if (isGraphics) {
+            patched = PatchCommandList((ID3D12CommandList*)cl, nullptr, "CreateCommandList1", riidStr, (int)type);
+        }
         bool expected = false;
         if (g_firstCreateRecorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
@@ -1683,7 +1711,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList1(ID3D12Device* self, UIN
             r.resetFn = resetFn; snprintf(r.resetMod, sizeof(r.resetMod), "%s", rsMod);
             r.setPsoFn = setPsoFn; snprintf(r.setPsoMod, sizeof(r.setPsoMod), "%s", spMod);
             r.initialPSO = nullptr; r.initialPsoAvailable = false;
-            r.vtReadable = vtReadable; r.patchedObject = false;
+            r.vtReadable = vtReadable; r.patchedObject = patched;
             r.ready.store(true, std::memory_order_release);
         }
         g_cmdListCreate1First.store(true, std::memory_order_relaxed);

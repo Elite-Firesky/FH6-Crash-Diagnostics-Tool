@@ -301,19 +301,47 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - Fixed `kDev_CreateCommandList` 5->12. No slot-5 CreateCommandList interpretation. No cmdList vtable patching until layout validated.
 - Hooks record durable first-hit: riid/type/nodeMask/flags/ptr/vt/module/Reset/SetPSO observation/initialPSO/patchedObject=0.
 - Capture/crash summary: first-hit emit + submit-ring correlation + DRED pointer-match log. DRED/breadcrumb/RLE unchanged.
+## Phase 2 — PSO tracking (deployed, pending crash validation)
+
+### Audit (SDK 10.0.26100.0, `d3d12.h`) — CONFIRMED
+
+- `ID3D12GraphicsCommandList` vtable base: 0-2 IUnknown, 3-6 ID3D12Object, 7 ID3D12DeviceChild::GetDevice, 8 ID3D12CommandList::GetType, 9 Close, **10 Reset**, 11 ClearState, 12 DrawInstanced, 13 DrawIndexedInstanced, ... **25 SetPipelineState** ...
+- `ID3D12GraphicsCommandList1..10` inherit linearly; header scan confirms none redeclare `Reset` or `SetPipelineState`. Inherited slots 10/25 remain valid.
+- RIIDs (SDK): GCL `{5B160D0F-...A455}`, GCL1 `{553103FB-...7CA7}`, GCL2 `{38C3E585-...2A28}`, GCL3 `{6FDA83A7-...6B3D}`, GCL4 `{8754318E-...4874}`, GCL5 `{55050859-...44EA}`, GCL6 `{C3827890-...0F80}`, GCL7 `{DD171223-...E2C1}`, GCL8 `{EE936EF9-...CE51}`, GCL9 `{34ED2808-...59E1}`, GCL10 `{7013C015-...8ACC}`.
+- CreateCommandList returns object for requested riid; we only patch when `type==DIRECT||BUNDLE` and riid is known GCL IID. COPY/COMPUTE/VIDEO not patched.
+- Reset takes `(pAllocator, pInitialState)` and sets initial PSO; SetPipelineState takes `(pPipelineState)`. Hook signatures/calling conventions match.
+- CmdList pointer identity is object identity; reuse possible — on create we reset counts/timestamps. No Release hook (lifetime/destruction not fully observable; limitation).
+
+### Implementation (minimal)
+
+- `PatchCommandList` now patches validated graphics cmdlists only: QI (observation), Reset (slot 10), SetPipelineState (slot 25). Stores CmdListState: vtable, type, riid, lastPSO, setCount, resetCount, createQpc, lastResetQpc, lastSetPsoQpc.
+- Hooks preserve original call/return; no per-draw logging; bounded SRWLOCK-protected map.
+- DRED capture logs tracked state: `pso_state=tracked last_pso=... set_count=... reset_count=... type=... riid=... createQpc=... lastResetQpc=... lastSetPsoQpc=... vt=...` plus existing PSO info lookup and submit-ring correlation. DRED breadcrumbs/RLE unchanged.
+
+### Build / deploy
+
+- **Build**: VS2022 BuildTools x64, clean (macro warnings only). `d3d12.dll` deployed **9:04:31 PM 2026-11-27**.
+- **Changed files**: `diagnostic/fh6_proxy/d3d12_proxy.cpp`, `diagnostic/fh6_proxy/d3d12.dll`, `diagnostic/INVESTIGATION.md`.
+
+### Runtime verification — PENDING next crash
+
+1. CreateCommandList hits correspond to real D3D12Core graphics cmdLists — **CONFIRMED** (20:54:06).
+2. Reset and SetPipelineState hooks actually fire — **PENDING**.
+3. Tracked pointers match ExecuteCommandLists pointers — **PENDING**.
+4. Tracked pointers match DRED node pointers in crash — **PENDING**.
+5. Last-bound PSO captured for incomplete cmdList — **PENDING**.
+6. No new instability/material crash-frequency change — **PENDING**.
+
 ## Status
 
 - **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. DRED boundaries captured; not root cause.
-- **Confirmed**: prior `CreateCommandList` hook used wrong slot 5 (SetPrivateDataInterface). Prior public-path negative result was invalid.
-- **Confirmed (Outcome A, 20:54:06)**: Public slot-12 `CreateCommandList` returns real D3D12Core graphics command lists. `cmdListCreate=183`. Ring-buffer samples show DIRECT `ID3D12GraphicsCommandList`/`ID3D12GraphicsCommandList7` objects with `vt=00007FFAFB400210 vtMod=D3D12Core.dll Reset=... SetPSO=...` — identical to DRED cmdList vtable family in the same capture. First durable hit was COPY type 3 (different vtable, expected) and correlated to submit ring.
-- **Not confirmed**: root cause; whether PSO/shader/resource correlation can be recovered by safely patching validated graphics cmdList objects.
+- **Confirmed**: slot-5 bug invalidated old public-path negative. Slot 12 corrected.
+- **Confirmed (Outcome A, 20:54:06)**: public CreateCommandList returns real D3D12Core DIRECT GCL/GCL7 cmdLists with same vtable as DRED (`...0210` family).
+- **Implemented, pending validation**: minimal PSO tracking for validated graphics cmdLists.
 
 ## Remaining unknowns
 
-- Safe PSO correlation path now that creation path is confirmed (must validate layout/IID before patching cmdList vtable).
-- Which PSO/shader/resource is associated with incomplete DRED draw boundaries.
+- Whether Reset/SetPSO hooks fire on real FH6 cmdLists and correlate to DRED in-flight node.
+- Last-bound PSO identity on incomplete DRED cmdList.
+- PSO->shader/resource correlation after PSO pointer is captured.
 - Root cause of DEVICE_HUNG.
-
-## Constraints / guardrails
-
-- Preserve DRED/breadcrumbs/RLE. No GPU workload/rendering behavior changes. No NVAPI/D3D12Core patching. No speculative slot patching. No cmdList vtable patching until layout validated. No broad instrumentation expansion. One experiment, one answer.
