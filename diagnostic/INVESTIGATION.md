@@ -1,0 +1,204 @@
+# FH6 Pascal Crash Investigation
+
+## Workspace
+
+- `forzahorizon6.exe.12244.dmp` — full user-mode minidump, ~11.74 GiB (`12606484776` bytes).
+- `diagnostic/FH6CapsDiag_actual.txt` — D3D12 capability probe output from this machine.
+- `diagnostic/FH6CapsDiag.cpp` — probe source.
+- WinDbg: `WinDbgX.exe` stub detected at `C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps\WinDbgX.exe`; user ran WinDbg 10.0.29680.1004.
+
+## Target / environment (from dump + diag)
+
+- Game: `forzahorizon6.exe` 6.483.970.0, timestamp `Tue Nov 3 22:33:22 2026 (6AEA6132)`, path `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\forzahorizon6.exe`.
+- OS: Windows 10 19045 (22H2), 8 logical processors, x64.
+- GPU: NVIDIA GeForce GTX 1070 Ti (Pascal GP104), `VEN_10DE DEV_1B82 SUBSYS_861D1043 REV_A1`, 8 GB VRAM. Driver `32.0.15.8266` / `582.66` (`nvwgf2umx.dll`, `nvldumdx.dll`, `nvapi64.dll`).
+- D3D12 stack in process: game-bundled Agility SDK `D3D12Core.dll` 1.619.2.0 (`C:\...\ForzaHorizon6\D3D12\D3D12Core.dll`) and game-bundled `d3d12.dll`; system `dxgi.dll` 10.0.19041.7802.
+- Pascal caps (from diag): FL 12_1 max, SM 6_5 max, MeshShaderTier NOT_SUPPORTED, SamplerFeedbackTier NOT_SUPPORTED, EnhancedBarriers OPTIONS12 query `E_INVALIDARG`, ResourceHeapTier 1, ResourceBindingTier 3.
+
+## Crash summary
+
+- **Faulting thread**: `0:044`, tid `2fd4.1e14`.
+- **Exception**: `c0000005` Access violation, write to address `0x0`.
+- **Faulting instruction**: `forzahorizon6+0x493ab05` — `mov dword ptr [0],0`. This is an intentional fatal-crash trap (not a random null deref).
+- **DXGI codes present**: `rsi=0x887a0006` (`DXGI_ERROR_DEVICE_HUNG`) at crash; frame 1/2 args include `0x887a0005` (`DXGI_ERROR_DEVICE_REMOVED`) and `0x887a0006`.
+- **Decoded message pointer**: `rdx` at frame 1 points to string at `0000027504e1c600`, begins `[HUNG] Frame::ApplyRenderMode...` and contains `TrackPresentation11::RenderModelInstances` / `Model Instances ...` (best-effort decode from `dq`; confirm with `da 0000027504e1c600`).
+- **Vendor/device in args**: frame 0 stack shows `0x10DE` / `0x1B82` (GTX 1070 Ti), consistent with device-hung reporting.
+
+`!analyze -v -hang` reports `APPLICATION_HANG_BusyHang` because WER is waiting inside `WerpReportFault` after the fatal AV; ignore it — the real exception is the AV/device-hung fatal path.
+
+## Module versions (lmv)
+
+- `forzahorizon6.exe` 6.483.970.0, timestamp `Tue Nov 3 22:33:22 2026 (6AEA6132)`, size `0B3FD000`, path `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\forzahorizon6.exe`.
+- `D3D12Core.dll` 1.619.2.0 (pre-release), timestamp `Thu Apr 16 05:07:29 2026 (69E06081)`, path `...\ForzaHorizon6\D3D12\D3D12Core.dll`, MS DirectX 12 Core Runtime.
+- `nvwgf2umx.dll` 32.0.15.8266 (582.66), timestamp `Tue Jun 9 11:08:50 2026 (6A27E632)`, path `C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_2cd601990a58e0e1\nvwgf2umx.dll`.
+
+## Event log evidence (user-provided)
+
+- **Application Error 1000** (`2026-11-27T08:57:40.8567864Z`, host `WIN-9MT51JM7Q1U`): `forzahorizon6.exe` 6.483.970.0 faulted at offset `0x493ab05`, exception `0xc0000005`, PID `0x2fd4`, start `0x01dd7e4afab854bf`, ReportId `5692d4de-f878-474a-89e8-43852dbceac2`. Matches this dump exactly.
+- **System nvlddmkm Event 153** (3 events within ~10s, first at `2026-11-27T08:57:29.6201558Z`, `\Device\Video3`, `Error occurred on GPUID: 100`). Message table not resolved on host, but events corroborate a driver/GPU-level fault ~11s before the app fatal report. Combined with in-dump `DXGI_ERROR_DEVICE_HUNG`, this strongly supports a real NVIDIA GPU hang/reset event, not just an app-side false positive.
+- **LiveKernelReports/WATCHDOG**: no recent dumps (all ~half year old). FH6 likely caught device removal and crashed before Windows emitted a live kernel watchdog dump.
+- **FH6 local crash report** (`C:\Users\Administrator\AppData\Local\ForzaHorizon6\Upload_CrashReport.xml`, UTC `2026-11-27_08-57-38`, same crash): confirms same signature - `REASON="Video card"`, `REASON_INFO="0xffffffff887a0006"`, `D3D_HR_ERROR="0x887a0005"`, `BUCKET="[HUNG] Frame::Apply|RenderMode::PreRender|CPresentationView::PreRender|FocusCarCubemap|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances ATC"`, same stack hash/trace. VRAM used ~4.25 GB / 7.65 GB budget (not exhausted). Settings at crash: Reflection=Extreme, CarLOD=Extreme, RTGI/RTReflection/SSR/SSGI/Shadows Off, XeSS NativeAA, 1920x1080, preset Custom.
+
+## Disassembly / fatal path
+
+### Intentional crash (frame 0)
+
+```
+forzahorizon6+0x493aa70:  ; fatal handler variant A
+  mov qword ptr [forzahorizon6!D3D12SDKPath+0x42940],0
+  xor r8d,r8d
+  xor edx,edx
+  lea rcx,[forzahorizon6!D3D12SDKVersion+0x596250]  ; log/message string?
+  call forzahorizon6+0x3337820                       ; logger/report
+  mov dword ptr [0],0                                ; intentional crash
+  ...
+
+forzahorizon6+0x493aaa0:  ; fatal handler variant B (takes args)
+  ... saves rcx/rdx/r8/r9, stack args ...
+  mov byte ptr [forzahorizon6!D3D12SDKPath+0x42939],0
+  mov qword ptr [forzahorizon6!D3D12SDKPath+0x42940],1
+  mov qword ptr [forzahorizon6!D3D12SDKPath+0x1bd1290],rax  ; stores arg30
+  ... computes value from args40/48, calls +0x493db40 ...
+  lea rcx,[forzahorizon6!D3D12SDKVersion+0x596260]
+  call forzahorizon6+0x3337820                       ; logger/report
+  mov dword ptr [0],0                                ; intentional crash (faulting rip)
+```
+
+Frame 0 is the `mov dword ptr [0],0` at `+0x493ab05`, the fall-through crash from variant B.
+
+### Callers (from stack, un-symbolized)
+
+```
+00 forzahorizon6+0x493ab05  ; fatal crash trap (variant B fallthrough)
+01 forzahorizon6+0x356be58  ; cleanup/epilogue after fatal report call; args include 887a0006, msg ptr, 10de, 1b82
+02 forzahorizon6+0x3589d4d  ; checks HRESULT/device state; calls fatal handlers at +0x3589d5c/+0x3589d70 in nearby paths
+03 forzahorizon6+0x356b764
+04 forzahorizon6+0x3568338
+05 forzahorizon6+0x35770c7
+06 forzahorizon6+0x28c9d2e
+...
+18 forzahorizon6+0x293b8b7
+19 forzahorizon6+0x4951d16
+1a kernel32!BaseThreadInitThunk
+1b ntdll!RtlUserThreadStart
+1c forzahorizon6+0x545eb6a
+```
+
+## Key observations
+
+- **Confirmed device-hung fatal path**. Frame 2 (`forzahorizon6+0x3589d10`) checks HRESULT in `ecx`; if `0x887A0005` (DEVICE_REMOVED), it gets the D3D12 device from global `forzahorizon6!D3D12SDKPath+0x1af1c78` (`[rax+30h]`), calls vtable `+0x128` (`GetDeviceRemovedReason`), then passes reason to `forzahorizon6+0x356b8b0`. If `0x8007000E` (OOM), it calls fatal variant A (`+0x493aa70`).
+- **Removed reason mapping confirmed** (`uf forzahorizon6+0x356b8b0`): builds a reason string (`887A0006` -> `[HUNG]...` at `D3D12SDKVersion+0x25a8`), then calls fatal reporter `forzahorizon6+0x493aaa0(ecx=esi, rdx=message, r8=[global+1160h], r9=[global+1164h])`. Reporter logs and traps via `mov dword ptr [0],0`.
+- **This dump**: `esi=0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`). Message: `[HUNG] Frame::Apply|RenderMode::PreRender|CPresentationView::PreRender|FocusCarCubemap|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances ATC`.
+- **Device chain confirmed**: `D3D12SDKPath+0x1af1c78 -> 00000274c28dd680`, `[+30h] -> 0000027e58b9a370` (D3D12Core `CLayeredObject<CDevice>::CContainedObject`). `dt D3D12Core!CDevice` unavailable (no private types); raw `dq`/`!address` show heap object only.
+- **Fence-stall detector exists but is not this crash path**. `forzahorizon6+0x356b764` polls fence `GetCompletedValue` (`vtable+0x40`, `rdi+330h`) against target `rbp`; on timeout it waits via `SetEventOnCompletion`/`WaitForSingleObject(1000ms)`. After 3 intervals with no progress it calls `356b8b0(0x102)`. This dump took the explicit device-removed/hung path instead.
+- **User-reported symptoms**: random timing (boot / ~20 min / ~2 hr); overclock faster, underclock does not stop; higher settings faster, minimum does not stop; VRAM never maxes; no flicker/black screen/system-wide TDR symptoms observed; FH6 freezes then pops error; other apps (e.g. BDO in tray) unaffected. This strongly suggests a **workload-triggered GPU hang in FH6**, not VRAM exhaustion or deterministic missing-feature gate.
+- **Pascal capability gaps remain plausible hang triggers**: FL 12_1, SM 6.5, no mesh shaders, no sampler feedback, no enhanced barriers/OPTIONS12, ResourceHeapTier 1. Agility SDK `D3D12Core.dll 1.619.2.0`, NV driver `32.0.15.8266` (582.66).
+
+## Next debugging steps
+
+### 1. Improve DRED capture quality (highest value)
+
+- **Map `UnknownOp(46)` and missing breadcrumb ops** in `diagnostic/fh6_proxy/d3d12_proxy.cpp`; current op history is mostly UnknownOp/BeginEvent/EndEvent, limiting usefulness.
+- **Write DRED dump to a dedicated file** (e.g. `d3d12_proxy_dred.txt`) on removal, in addition to ring buffer. The 4096-line ring buffer overwrites startup/DRED-enable lines during long sessions.
+- **Capture more context**: queue type/name, command list debug name, last completed/next-not-completed already present; add per-queue last ExecuteCommandLists count/QPC and, if cheap, last signaled fence/value.
+- **Treat all-completed breadcrumbs cautiously**: this capture had `completed=X/X` for all 64 nodes and `DRED_PF1 vaddr=0x0`; absence of an incomplete breadcrumb is not proof of no hang in those lists.
+
+### 2. Correlate across crashes
+
+- Collect `d3d12_proxy.log`, `CrashReport.xml`, and nvlddmkm/Application Error events for each repro. Compare buckets/contexts: prior `Model Instances ATC` vs 14:55:47 `ProceduralUseZPrepass` - both Track/render-model related but different passes.
+- If DRED keeps showing completed nodes only, consider adding lightweight command-list/queue execution markers (runtime-verified) or using external tooling that can capture GPU execution state.
+
+### 3. Dump-deepening in WinDbg (limited yield)
+
+```text
+dq 0000027e58b9a370 L120
+ln poi(0000027e58b9a370)
+x D3D12Core!*DRED*
+x D3D12Core!*DeviceRemovedExtendedData*
+```
+
+### 4. Isolate pass/settings (workaround hunting, not proof)
+
+Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances ATC` and `Frame::Apply|RenderMode::World|RenderOpaque|Track|ProceduralUseZPrepass`. Test settings affecting Track/model rendering, cubemaps/reflections, shadows, SSR/SSGI, procedural/Z-prepass-related quality options. Avoid claiming a fix unless reproduced A/B.
+## Hypotheses (unconfirmed)
+
+- **H1 (most plausible): Pascal/driver-sensitive GPU hang in FH6 Track rendering passes** - device removal is real (`DXGI_ERROR_DEVICE_HUNG` + nvlddmkm 153), but bucket varies (`Model Instances ATC`, `ProceduralUseZPrepass`). This points to workload-triggered hang/marginal GPU behavior on GP104/NV 582.66 rather than one deterministic missing D3D12 feature. Specific draw/shader/PSO still unknown.
+- **H2: Agility SDK 1.619.2.0 + Pascal driver interaction** — possible contributing factor.
+- **H3: General GPU instability/power/OC** — underclock/min settings not stopping it argues against simple instability, but not fully ruled out.
+
+## Proxy instrumentation (2026-11-27, DRED build)
+
+- **Built** `diagnostic/fh6_proxy/d3d12.dll` - D3D12 export-forwarding proxy with instrumentation-only hooks. No shader patching, no capability spoofing, no D3D12 runtime replacement.
+- **Hooks**: Device `CreateCommandQueue/CreateGraphicsPipelineState/CreateComputePipelineState/GetDeviceRemovedReason`; Device1 `CreatePipelineLibrary`; Device2 `CreatePipelineState`; Queue `ExecuteCommandLists/Signal/Wait`; PipelineLibrary `LoadGraphicsPipeline/LoadComputePipeline`; PipelineLibrary1 `LoadPipeline`. DRED enable attempted before `D3D12CreateDevice` (`ID3D12DeviceRemovedExtendedDataSettings1` preferred; fallback `Settings`). Capture on first failed `GetDeviceRemovedReason`.
+- **Logging**: 4096x384-line in-memory ring buffer, QPC+local timestamps. `d3d12_proxy.log` flushed only on device-removal capture; normal exit loses ring buffer. Startup lines can roll off during long sessions.
+- **Observed (old verbose build, crash repro attempt)**: 4 `D3D12CreateDevice` calls, all `S_OK`; no hook/original-call failures. Crash log tail contained only PSO-creation records - inconclusive because DEVICE_HUNG occurs during GPU execution.
+- **Observed (compact build, ~30 min no crash)**: ~8k lines, manageable.
+- **Repro 2026-11-27 ~12:28:59 local** (settings unconfirmed): last PSO log `12:28:15.017`; nvlddmkm 153 at `12:28:36, 12:28:36, 12:28:46`; Application Error 1000 at `12:28:59`. ~44s gap between last PSO creation and crash - consistent with GPU execution hang in already-created PSO/pass.
+
+## Repro 2026-11-27 14:55:47 local (DRED capture)
+
+- **Artifacts**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12_proxy.log` (501567 bytes, 4096 lines, flushed 14:55:47), `d3d12_proxy_loaded.txt`, `C:\Users\Administrator\AppData\Local\ForzaHorizon6\CrashReport.xml`, `HangReport.xml`.
+- **Windows events**: nvlddmkm 153 at `14:55:39`, `14:55:39`, `14:55:47` (System, `\Device\Video3` pattern as before; message body empty in queried output). Application Error 1000 at `14:55:58`, fault `forzahorizon6.exe+0x493ab05`, exception `0xc0000005`, process 0xa0c.
+- **CrashReport.xml**: same fatal signature/fault offset as prior dump (`REASON=Video card`, `REASON_INFO=0xffffffff887a0006`, `D3D_HR_ERROR=0x887a0005`, `STACK_HASH=0xe7a0669b`, stack starts `0x493ab05,0x356be58,0x3589d4d,...`). **Different bucket**: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|ProceduralUseZPrepass` (prior: `FocusCarCubemap|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances ATC`). VRAM 6545870848 / 7539507200 budget, shared 714084352 / 7860816384 - not exhausted. Settings: RTGI/RTReflection off, Reflection High, SSR Ultra, Shadows Low, NightShadows Off, CarLOD High, Shader Extreme, VolumetricFog Off, Particles VeryLow, 1080p/60/VSync off.
+- **Proxy capture**: `DEVICE_REMOVED reason=0x887a0006 ExecuteCommandLists=1488780 lastExecSubmitQpc=594757706038 qpc=594759879354`. DRED auto-breadcrumbs Output1 dump present (64 nodes). `DRED_PF1 vaddr=0x0` (no useful page-fault address).
+- **DRED breadcrumbs**: all reported nodes show `completed=X/X`; no incomplete/next-not-completed breadcrumb observed. Op history is mostly `UnknownOp(46)`/`BeginEvent`/`EndEvent` (proxy op enum incomplete). Breadcrumb contexts include `ProceduralRenderZPrepass`, `Presentation11::TrackPresentation11::RenderModelInstances`, `Model Instances ATC`, `ProceduralUseZPrepass`, `Shadow Render`, etc. Node 14 contains contexts matching the crash bucket (`ProceduralRenderZPrepass` breadcrumb 1/13, `ProceduralUseZPrepass` breadcrumb 15), but node 14 is fully completed.
+- **Interpretation (cautious)**: DRED capture worked, but did not isolate an in-flight GPU op. All-completed breadcrumbs + `vaddr=0x0` page fault means this capture does not pinpoint the hung draw/dispatch/shader. Possible reasons include TDR/breadcrumb state normalization, hang outside breadcrumb-granular op tracking, unmapped op 46, or queue/command-list not represented as expected. The bucket change across crashes reinforces workload-sensitive GPU hang on Pascal rather than one deterministic PSO/feature gate.
+
+## Repro 2026-11-27 15:57:46 local (DRED capture - incomplete boundary found)
+
+- **Artifacts**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12_proxy.log` (1,019,976 bytes, 15:57:46), `d3d12_proxy_loaded.txt`, `C:\Users\Administrator\AppData\Local\ForzaHorizon6\CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **15:57:38, 15:57:39, 15:57:46** (System). Application Error 1000 at **15:57:58**, fault `forzahorizon6.exe+0x493ab05`, exception `0xc0000005`, process `0x2d40`.
+- **CrashReport.xml**: same fatal signature (`REASON=Video card`, `REASON_INFO=0xffffffff887a0006`, `D3D_HR_ERROR=0x887a0005`, `STACK_HASH=0xe7a0669b`, same stack). Bucket: `[HUNG] Frame::Apply|RenderMode::PreRender|CPresentationView::PreRender|FocusCarCubemap|Track|Presentation11::TrackPresentation11::RenderModelInstances`. VRAM 6,430,396,416 / 7,592,013,824 - not exhausted.
+- **Proxy capture**: `DEVICE_REMOVED reason=0x887a0006 ExecuteCommandLists=727122 lastExecSubmitQpc=631935915134 qpc=631954968858`. `DRED_PF1 vaddr=0x0`. DRED AB1 summary: `nodes_examined=94 hard_limit=256 node_limit_reached=0 budget_exhausted=1 more_nodes_may_remain=1 stop_reason=dred_line_budget_exhausted dred_log_records_omitted=2 dred_budget_remaining=0`.
+- **Key DRED finding (node 69, incomplete)**:
+  - `DRED_AB1[69] cmdList=000001EE6101DBA0 cmdQueue=000001ED88FE2F60 count=21 contexts=20`
+  - `breadcrumbs=21 rawLast=4 rawReadable=1 clampedLast=4 incomplete=1`
+  - `last-completed idx=3 raw=4 op=BeginEvent(1)`; `next-not-completed idx=4 op=BeginEvent(1)`
+  - Ops: `0=BeginCommandList(46), 1=BeginEvent, 2=EndEvent, 3=BeginEvent <last-completed>, 4=BeginEvent <next-not-completed>, 5=EndEvent, ... 20=EndEvent` (all 21 logged).
+  - Context correlation at boundary: `index=3 op=BeginEvent(1) context=Presentation11::TrackPresentation11::RenderModelInstances` (ctx 2,3); `index=4 op=BeginEvent(1) context=Model Instances ATC` (ctx 4,5). Other contexts in same list include `ProceduralRenderZPrepass`, `Cubemap Terrain`, `ProceduralUseZPrepass`, `ProceduralNoZPrepass`, `Presentation11::TrackPresentation11::RenderModelInstances`.
+- **Nodes 70-94**: all `incomplete=1 rawLast=0 next-not-completed idx=0 op=BeginCommandList(46)` - never started; consistent with queued work behind the hung command list.
+- **Interpretation (cautious)**: this is the first capture with a readable incomplete DRED boundary. The boundary aligns strongly with the CrashReport bucket (`...|Track|Presentation11::TrackPresentation11::RenderModelInstances` / `Model Instances ATC`). DRED op history contains only BeginCommandList/BeginEvent/EndEvent markers; no Draw/Dispatch/ExecuteIndirect op is recorded in this command list's breadcrumb history. Therefore we have a **pass/context boundary** (Model Instances ATC, inside TrackPresentation11::RenderModelInstances), not the exact GPU draw/dispatch/shader. The hang may be in work submitted between BeginEvent(idx=4) and the next recorded breadcrumb, but that work is not represented as a DRED breadcrumb op in this capture.
+
+## Repro 2026-11-27 17:13:09 local (DRED capture - ProceduralUseZPrepass boundary)
+
+- **Artifacts**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12_proxy.log` (1,082,344 bytes, 17:13:09), `C:\Users\Administrator\AppData\Local\ForzaHorizon6\CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **17:13:01, 17:13:02, 17:13:09**. Application Error 1000 at **17:13:12**, fault `forzahorizon6.exe+0x493ab05`, `0xc0000005`, pid `0x261c`.
+- **CrashReport.xml**: same fatal signature (`REASON_INFO=0xffffffff887a0006`, `D3D_HR_ERROR=0x887a0005`, `STACK_HASH=0xe7a0669b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|ProceduralUseZPrepass`. VRAM 4,548,026,368 / 7,645,167,616 - not exhausted.
+- **Proxy capture**: `DEVICE_REMOVED reason=0x887a0006 ExecuteCommandLists=1562249 lastExecSubmitQpc=677180543777 qpc=677186096899`. `DRED_PF1 vaddr=0x0`. `DRED_AB1_SUMMARY nodes_examined=115 nodes_logged=115 hard_limit=256 node_limit_reached=0 budget_exhausted=0 more_nodes_may_remain=0 stop_reason=end_of_list dred_log_records_omitted=0 dred_budget_remaining=1785`.
+- **Key DRED finding (node 94, incomplete, only in-progress node)**:
+  - `DRED_AB1[94] cmdList=0000024B50387580 cmdQueue=00000249633ADB60 count=5 contexts=4 priority=incomplete_or_unknown`
+  - `breadcrumbs=5 rawLast=2 rawReadable=1 clampedLast=2 incomplete=1`
+  - `last-completed idx=1 raw=2 op=BeginEvent(1)`; `next-not-completed idx=2 op=EndEvent(2)`
+  - Ops: `0=BeginCommandList(46), 1=BeginEvent(1) <last-completed>, 2=EndEvent(2) <next-not-completed>, 3=BeginEvent(1), 4=EndEvent(2)`.
+  - Contexts: `index=1 op=BeginEvent(1) context=ProceduralUseZPrepass` (ctx 0,1), `index=3 op=BeginEvent(1) context=ProceduralUseZPrepass` (ctx 2,3).
+  - Submit correlation: `cmdList=0000024B50387580` most recent match `exec=1562220 qseq=1452533 queue=00000249633ADB60 qpc=677104574106 batch=45` (also matched older execs 1562190/1562159/1562129 on same queue).
+- **Nodes 95-115**: `incomplete=1 rawLast=0 next-not-completed idx=0 op=BeginCommandList(46)` - never started.
+- **Interpretation (cautious)**: the in-flight boundary is inside `ProceduralUseZPrepass` scope (between BeginEvent idx=1 and EndEvent idx=2). This matches the CrashReport bucket exactly. As before, DRED breadcrumb history contains only event markers; no Draw/Dispatch/ExecuteIndirect op is recorded. We have a tighter pass/scope boundary and submit correlation, but still not the exact GPU draw/dispatch/shader/PSO.
+
+## Repro 2026-11-27 17:31:20 local (draw-level DRED boundary)
+
+- **Artifacts**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12_proxy.log` (1,128,420 bytes, 17:31:20), `C:\Users\Administrator\AppData\Local\ForzaHorizon6\CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **17:31:12, 17:31:13, 17:31:20**. Application Error 1000 at **17:31:21**, fault `forzahorizon6.exe+0x493ab05`, `0xc0000005`, pid `0x26c`.
+- **CrashReport.xml**: same fatal signature (`REASON_INFO=0xffffffff887a0006`, `D3D_HR_ERROR=0x887a0005`, `STACK_HASH=0xe7a0669b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|ProceduralUseZPrepass`. VRAM 4,250,906,624 / 7,645,167,616 - not exhausted.
+- **Proxy capture**: `DEVICE_REMOVED reason=0x887a0006 ExecuteCommandLists=133819 lastExecSubmitQpc=688092676630 qpc=688095433257`. `DRED_PF1 vaddr=0x0`. `DRED_AB1_SUMMARY nodes_examined=116 nodes_logged=80 hard_limit=256 node_limit_reached=0 budget_exhausted=1 more_nodes_may_remain=1 stop_reason=dred_line_budget_exhausted dred_log_records_omitted=13 dred_budget_remaining=0`.
+- **Key finding - markers-only blocker confirmed fixed**: after adding `ID3D12DeviceRemovedExtendedDataSettings2::UseMarkersOnlyAutoBreadcrumbs(FALSE)`, DRED history now includes `DrawIndexedInstanced(4)`, `DrawInstanced(3)`, `Dispatch(6)`, `ExecuteIndirect(5)`, etc. Previous event-only history was consistent with markers-only suppression.
+- **In-flight node 95 (only in-progress node)**:
+  - `DRED_AB1[95] cmdList=000002641AC56B20 cmdQueue=000002637153A390 count=1547 contexts=8 priority=incomplete_or_unknown`
+  - `breadcrumbs=1547 rawLast=456 rawReadable=1 clampedLast=456 incomplete=1`
+  - `last-completed idx=455 raw=456 op=DrawIndexedInstanced(4)`
+  - `next-not-completed idx=456 op=DrawIndexedInstanced(4)`
+  - Surrounding ops: 440-455 DrawIndexedInstanced, 456 `<next-not-completed>`, 457-469 DrawIndexedInstanced.
+  - Contexts: `index=1 op=BeginEvent(1) context=ProceduralUseZPrepass` (ctx 0,1); `index=1064 Opaque`; `index=1068 AlphaTested`; `index=1070 ProceduralUseZPrepass`. Draw 456 is inside the ProceduralUseZPrepass scope (after index 1, before 1064).
+  - Submit correlation: `exec=133788 qseq=124884 queue=000002637153A390 qpc=688014789142 batch=45` (also 133746/133716/133687).
+- **Interpretation (cautious)**: this is the first draw-level in-flight boundary. The GPU stalled at/around `DrawIndexedInstanced` breadcrumb 456 in `ProceduralUseZPrepass`, matching the crash bucket. We still do not know which PSO/shader/root signature/resources were bound at that draw - DRED breadcrumbs do not record PSO binding state.
+
+## Status
+
+- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG` with nvlddmkm 153, VRAM not exhausted. Buckets implicate Track render passes (`Model Instances ATC`, `ProceduralUseZPrepass`).
+- **Confirmed**: markers-only DRED suppression was blocking draw-level visibility; disabling it via Settings2 exposed draw/dispatch breadcrumbs. 17:31:20 capture gives a draw-level boundary: node 95, `ProceduralUseZPrepass`, `next-not-completed idx=456 DrawIndexedInstanced(4)`, submitted exec 133788/qseq 124884.
+- **Not confirmed**: exact PSO/shader/resource state for draw 456, or whether the hang is this specific draw vs. a nearby GPU workload. `DRED_PF1 vaddr=0x0`.
+- **Next actionable steps**:
+  1. **PSO/command-list state correlation (targeted, runtime-verified)**: to identify draw 456's PSO, we need minimal command-list instrumentation (e.g. hook `SetPipelineState` and record last PSO per command list; optionally sample draw count). Must verify vtable slots on FH6's D3D12Core runtime before enabling; keep overhead low.
+  2. **Improve budget for draw-heavy nodes**: budget exhausted at 80/116 nodes logged. Prioritization helped, but large in-flight histories consume budget. Consider compacting op logging for long draw runs (e.g. run-length encode consecutive same-op sequences) while preserving boundary window and context mapping.
+  3. **Cross-capture comparison**: both 17:13:09 and 17:31:20 hit `ProceduralUseZPrepass` in the same bucket family; 17:31:20 gives draw-level index 456. Compare pass/submit patterns across more captures before attributing to a single PSO.
+  4. **Controlled A/B workaround hunting** only after we have PSO/shader evidence or a reproducible setting correlation.

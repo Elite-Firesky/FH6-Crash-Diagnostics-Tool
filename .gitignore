@@ -1,0 +1,16 @@
+# Build artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+
+# Keep built binaries optional - comment out if you want them tracked
+# diagnostic/fh6_proxy/d3d12.dll
+# diagnostic/build/FH6CapsDiag.exe
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

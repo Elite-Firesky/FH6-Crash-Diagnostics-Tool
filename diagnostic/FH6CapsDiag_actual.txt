@@ -1,0 +1,119 @@
+FH6 Pascal Capability Diagnostic
+================================
+This tool queries D3D12 capabilities through the system D3D12 runtime.
+It does not modify any files and does not use Agility SDK DLLs.
+
+CreateDXGIFactory1: S_OK (0x00000000)
+Adapter: NVIDIA GeForce GTX 1070 Ti
+  VendorId: 0x10DE
+  DeviceId: 0x1B82
+  SubSysId: 0x861D1043
+  Revision: 0x00A1
+  DedicatedVideoMemory: 8450473984 bytes (7.87 GiB)
+  DedicatedSystemMemory: 0 bytes
+  SharedSystemMemory: 8557107200 bytes
+  AdapterLuid: 0x00000000:00008D81
+  Flags: 0x00000000
+  D3D12CreateDevice(FeatureLevel=12_2): E_INVALIDARG (0x80070057)
+  D3D12CreateDevice(FeatureLevel=12_1): S_OK (0x00000000)
+  Device created at FeatureLevel=12_1
+  CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, size=24): S_OK (0x00000000)
+    MaxSupportedFeatureLevel: 12_1 (0xC100)
+  CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, request=0x69): E_INVALIDARG (0x80070057)
+    Retry request 6_8 (0x68): E_INVALIDARG (0x80070057)
+    Retry request 6_7 (0x67): E_INVALIDARG (0x80070057)
+    Retry request 6_6 (0x66): S_OK (0x00000000) -> HighestShaderModel=6_5 (0x65)
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, size=60): S_OK (0x00000000)
+    DoublePrecisionFloatShaderOps: TRUE
+    OutputMergerLogicOp: TRUE
+    MinPrecisionSupport: 0x0
+    TiledResourcesTier: 3
+    ResourceBindingTier: TIER_3 (3)
+    PSSpecifiedStencilRefSupported: FALSE
+    TypedUAVLoadAdditionalFormats: TRUE
+    ROVsSupported: TRUE
+    ConservativeRasterizationTier: 2
+    MaxGPUVirtualAddressBitsPerResource: 40
+    StandardSwizzle64KBSupported: FALSE
+    CrossNodeSharingTier: 0
+    CrossAdapterRowMajorTextureSupported: FALSE
+    VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation: TRUE
+    ResourceHeapTier: TIER_1 (1)
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, size=24): S_OK (0x00000000)
+    WaveOps: TRUE
+    WaveLaneCountMin: 32
+    WaveLaneCountMax: 32
+    TotalLaneCount: 2432
+    ExpandedComputeResourceStates: TRUE
+    Int64ShaderOps: TRUE
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, size=8): S_OK (0x00000000)
+    MeshShaderTier: NOT_SUPPORTED (0)
+    SamplerFeedbackTier: NOT_SUPPORTED (0)
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12): E_INVALIDARG (0x80070057)
+    (OPTIONS12 not available or query failed; fields not trustworthy)
+  CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, size=20): S_OK (0x00000000)
+    TileBasedRenderer: FALSE
+    UMA: FALSE
+    CacheCoherentUMA: FALSE
+    IsolatedMMU: TRUE
+  CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, size=8): S_OK (0x00000000)
+    MaxGPUVirtualAddressBitsPerResource: 40
+    MaxGPUVirtualAddressBitsPerProcess: 40
+
+Adapter: Microsoft Basic Render Driver
+  VendorId: 0x1414
+  DeviceId: 0x008C
+  SubSysId: 0x00000000
+  Revision: 0x0000
+  DedicatedVideoMemory: 0 bytes (0.00 GiB)
+  DedicatedSystemMemory: 0 bytes
+  SharedSystemMemory: 8557107200 bytes
+  AdapterLuid: 0x00000000:00009A61
+  Flags: 0x00000002 [SOFTWARE]
+  D3D12CreateDevice(FeatureLevel=12_2): E_INVALIDARG (0x80070057)
+  D3D12CreateDevice(FeatureLevel=12_1): S_OK (0x00000000)
+  Device created at FeatureLevel=12_1
+  CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, size=24): S_OK (0x00000000)
+    MaxSupportedFeatureLevel: 12_1 (0xC100)
+  CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, request=0x69): E_INVALIDARG (0x80070057)
+    Retry request 6_8 (0x68): E_INVALIDARG (0x80070057)
+    Retry request 6_7 (0x67): E_INVALIDARG (0x80070057)
+    Retry request 6_6 (0x66): S_OK (0x00000000) -> HighestShaderModel=6_2 (0x62)
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, size=60): S_OK (0x00000000)
+    DoublePrecisionFloatShaderOps: TRUE
+    OutputMergerLogicOp: TRUE
+    MinPrecisionSupport: 0x3
+    TiledResourcesTier: 3
+    ResourceBindingTier: TIER_3 (3)
+    PSSpecifiedStencilRefSupported: TRUE
+    TypedUAVLoadAdditionalFormats: TRUE
+    ROVsSupported: TRUE
+    ConservativeRasterizationTier: 3
+    MaxGPUVirtualAddressBitsPerResource: 32
+    StandardSwizzle64KBSupported: TRUE
+    CrossNodeSharingTier: 0
+    CrossAdapterRowMajorTextureSupported: TRUE
+    VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation: TRUE
+    ResourceHeapTier: TIER_2 (2)
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, size=24): S_OK (0x00000000)
+    WaveOps: TRUE
+    WaveLaneCountMin: 4
+    WaveLaneCountMax: 4
+    TotalLaneCount: 32
+    ExpandedComputeResourceStates: TRUE
+    Int64ShaderOps: TRUE
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, size=8): S_OK (0x00000000)
+    MeshShaderTier: NOT_SUPPORTED (0)
+    SamplerFeedbackTier: NOT_SUPPORTED (0)
+  CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12): E_INVALIDARG (0x80070057)
+    (OPTIONS12 not available or query failed; fields not trustworthy)
+  CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, size=20): S_OK (0x00000000)
+    TileBasedRenderer: FALSE
+    UMA: TRUE
+    CacheCoherentUMA: TRUE
+    IsolatedMMU: FALSE
+  CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, size=8): S_OK (0x00000000)
+    MaxGPUVirtualAddressBitsPerResource: 32
+    MaxGPUVirtualAddressBitsPerProcess: 47
+
+Done.
