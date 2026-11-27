@@ -318,11 +318,11 @@ static const GUID kDeviceIIDs[] = {
     {0x81dadc15,0x2bad,0x4392,{0x93,0xc5,0x10,0x13,0x45,0xc4,0xaa,0x98}}, // ID3D12Device3
     {0xe865df17,0xa9ee,0x46f9,{0xa4,0x63,0x30,0x98,0x31,0x5a,0xa2,0xe5}}, // ID3D12Device4
     {0x8b4f173b,0x2fea,0x4b80,{0x8f,0x58,0x43,0x07,0x19,0x1a,0xb9,0x5d}}, // ID3D12Device5
-    {0xc70b221b,0x40e4,0x4a17,{0x89,0xaf,0x02,0x5a,0x00,0x27,0xa2,0xb4}}, // ID3D12Device6
+    {0xc70b221b,0x40e4,0x4a17,{0x89,0xaf,0x02,0x5a,0x07,0x27,0xa6,0xdc}}, // ID3D12Device6 (SDK 10.0.26100.0)
     {0x5c014b53,0x68a1,0x4b9b,{0x8b,0xd1,0xdd,0x60,0x46,0xb9,0x35,0x8b}}, // ID3D12Device7
-    {0x9218e6bb,0xf944,0x4f7e,{0xa7,0x5c,0xb4,0xba,0x60,0xf6,0xd4,0xd2}}, // ID3D12Device8
+    {0x9218e6bb,0xf944,0x4f7e,{0xa7,0x5c,0xb1,0xb2,0xc7,0xb7,0x01,0xf3}}, // ID3D12Device8 (SDK 10.0.26100.0)
     {0x4c80e962,0xf032,0x4f60,{0xbc,0x9e,0xeb,0xc2,0xcf,0xa1,0xd8,0x3c}}, // ID3D12Device9
-    {0x517f8718,0xaa66,0x49f9,{0xb0,0x2b,0xa7,0xab,0x89,0xc0,0x60,0x12}}, // ID3D12Device10
+    {0x517f8718,0xaa66,0x49f9,{0xb0,0x2b,0xa7,0xab,0x89,0xc0,0x60,0x31}}, // ID3D12Device10 (SDK 10.0.26100.0)
 };
 static const GUID kIID_PipelineLibrary  = {0xc64226a8,0x9201,0x46af,{0xb4,0xcc,0x53,0xfb,0x9f,0xf7,0x41,0x4f}};
 static const GUID kIID_PipelineLibrary1 = {0x80eabf42,0x2568,0x4e5e,{0xbd,0x82,0xc3,0x7f,0x86,0x96,0x1d,0xc3}};
@@ -349,6 +349,7 @@ static char g_installSummary[1024] = {};
 static std::atomic<bool> g_installSummarySet{false};
 static SRWLOCK g_seenIidLock = SRWLOCK_INIT;
 static std::vector<GUID> g_seenIids;
+static std::vector<std::string> g_seenDeviceIidDetails; // durable first-seen device IID details
 static std::atomic<uint64_t> g_qiCalls{0};
 static std::atomic<uint64_t> g_qiNewIids{0};
 static std::unordered_map<void*, std::string> g_psoInfo;
@@ -968,6 +969,47 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
             char gs[64]; GuidToStr(iids[qi], gs, sizeof(gs));
             Log("qi.iid[%llu]=%s", (unsigned long long)qi, gs);
         }
+        std::vector<std::string> devDetails;
+        AcquireSRWLockShared(&g_seenIidLock);
+        devDetails = g_seenDeviceIidDetails;
+        ReleaseSRWLockShared(&g_seenIidLock);
+        Log("qi.seen_device_iids count=%llu", (unsigned long long)devDetails.size());
+        for (size_t di = 0; di < devDetails.size(); di++) {
+            Log("qi.device_iid[%llu]=%s", (unsigned long long)di, devDetails[di].c_str());
+        }
+    }
+    // Observation-only: QI known device interfaces at capture time and log CL/CL1 slot owners.
+    // No patching. Helps correlate DRED cmdList vtable with device interface that may create it.
+    {
+        struct DevProbe { const char* name; GUID iid; };
+        static const DevProbe probes[] = {
+            { "ID3D12Device6",  {0xc70b221b,0x40e4,0x4a17,{0x89,0xaf,0x02,0x5a,0x07,0x27,0xa6,0xdc}} },
+            { "ID3D12Device8",  {0x9218e6bb,0xf944,0x4f7e,{0xa7,0x5c,0xb1,0xb2,0xc7,0xb7,0x01,0xf3}} },
+            { "ID3D12Device10", {0x517f8718,0xaa66,0x49f9,{0xb0,0x2b,0xa7,0xab,0x89,0xc0,0x60,0x31}} },
+            { "ID3D12Device11", {0x5405c344,0xd457,0x444e,{0xb4,0xdd,0x23,0x66,0xe4,0x5a,0xee,0x39}} },
+            { "ID3D12Device12", {0x5af5c532,0x4c91,0x4cd0,{0xb5,0x41,0x15,0xa4,0x05,0x39,0x5f,0xc5}} },
+            { "ID3D12Device13", {0x14eecffc,0x4df8,0x40f7,{0xa1,0x18,0x5c,0x81,0x6f,0x45,0x69,0x5e}} },
+            { "ID3D12Device14", {0x5f6e592d,0xd895,0x44c2,{0x8e,0x4a,0x88,0xad,0x49,0x26,0xd3,0x23}} },
+        };
+        for (const auto& p : probes) {
+            IUnknown* obj = nullptr;
+            HRESULT qhr = dev->QueryInterface(p.iid, (void**)&obj);
+            if (SUCCEEDED(qhr) && obj) {
+                void** vt = *(void***)obj;
+                char vtMod[64]={}, clMod[64]={}, cl1Mod[64]={};
+                ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+                if (IsReadable(vt, sizeof(void*) * 60)) {
+                    ModNameFromPtr(vt[kDev_CreateCommandList], clMod, sizeof(clMod));
+                    ModNameFromPtr(vt[kDev4_CreateCommandList1], cl1Mod, sizeof(cl1Mod));
+                    Log("device.capture_probe %s obj=%p vt=%p vtMod=%s CL[5]=%p mod=%s CL1[51]=%p mod=%s", p.name, (void*)obj, (void*)vt, vtMod, vt[kDev_CreateCommandList], clMod, vt[kDev4_CreateCommandList1], cl1Mod);
+                } else {
+                    Log("device.capture_probe %s obj=%p vt=%p vtMod=%s vt_unreadable", p.name, (void*)obj, (void*)vt, vtMod);
+                }
+                obj->Release();
+            } else {
+                Log("device.capture_probe %s qi_hr=0x%08lx", p.name, (unsigned long)qhr);
+            }
+        }
     }
 
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
@@ -1243,6 +1285,18 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
                     int n4 = snprintf(line4, sizeof(line4), "  qi.iid[%llu]=%s\r\n", (unsigned long long)qi, gs);
                     if (n4 > 0) { DWORD wr4 = 0; WriteFile(hf, line4, (DWORD)n4, &wr4, nullptr); }
                 }
+                std::vector<std::string> devDetails;
+                AcquireSRWLockShared(&g_seenIidLock);
+                devDetails = g_seenDeviceIidDetails;
+                ReleaseSRWLockShared(&g_seenIidLock);
+                char line5[256];
+                int n5 = snprintf(line5, sizeof(line5), "  qi.seen_device_iids count=%llu\r\n", (unsigned long long)devDetails.size());
+                if (n5 > 0) { DWORD wr5 = 0; WriteFile(hf, line5, (DWORD)n5, &wr5, nullptr); }
+                for (size_t di = 0; di < devDetails.size(); di++) {
+                    char line6[1024];
+                    int n6 = snprintf(line6, sizeof(line6), "  qi.device_iid[%llu]=%s\r\n", (unsigned long long)di, devDetails[di].c_str());
+                    if (n6 > 0) { DWORD wr6 = 0; WriteFile(hf, line6, (DWORD)n6, &wr6, nullptr); }
+                }
             }
             CloseHandle(hf);
         }
@@ -1426,6 +1480,13 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList1(ID3D12Device* self, UIN
 static bool IsKnownDeviceIID(REFIID riid) {
     if (riid == __uuidof(ID3D12Device)) return true;
     for (size_t i = 0; i < sizeof(kDeviceIIDs) / sizeof(kDeviceIIDs[0]); i++) if (riid == kDeviceIIDs[i]) return true;
+    static const GUID kExtra[] = {
+        {0x5405c344,0xd457,0x444e,{0xb4,0xdd,0x23,0x66,0xe4,0x5a,0xee,0x39}}, // ID3D12Device11
+        {0x5af5c532,0x4c91,0x4cd0,{0xb5,0x41,0x15,0xa4,0x05,0x39,0x5f,0xc5}}, // ID3D12Device12
+        {0x14eecffc,0x4df8,0x40f7,{0xa1,0x18,0x5c,0x81,0x6f,0x45,0x69,0x5e}}, // ID3D12Device13
+        {0x5f6e592d,0xd895,0x44c2,{0x8e,0x4a,0x88,0xad,0x49,0x26,0xd3,0x23}}, // ID3D12Device14
+    };
+    for (size_t i = 0; i < sizeof(kExtra) / sizeof(kExtra[0]); i++) if (riid == kExtra[i]) return true;
     return false;
 }
 
@@ -1441,13 +1502,20 @@ static void LogObservedIID(const char* source, REFIID riid, void* obj) {
         void** vt = *(void***)obj;
         char vtMod[64]={}, clMod[64]={}, cl1Mod[64]={};
         ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+        char detail[512];
         if (IsReadable(vt, sizeof(void*) * 60)) {
             ModNameFromPtr(vt[kDev_CreateCommandList], clMod, sizeof(clMod));
             ModNameFromPtr(vt[kDev4_CreateCommandList1], cl1Mod, sizeof(cl1Mod));
-            Log("qi.new_device_iid source=%s iid=%s obj=%p vt=%p vtMod=%s CL[5]=%p mod=%s CL1[51]=%p mod=%s", source, gs, obj, (void*)vt, vtMod, vt[kDev_CreateCommandList], clMod, vt[kDev4_CreateCommandList1], cl1Mod);
+            snprintf(detail, sizeof(detail), "source=%s iid=%s obj=%p vt=%p vtMod=%s CL[5]=%p mod=%s CL1[51]=%p mod=%s",
+                source, gs, obj, (void*)vt, vtMod, vt[kDev_CreateCommandList], clMod, vt[kDev4_CreateCommandList1], cl1Mod);
         } else {
-            Log("qi.new_device_iid source=%s iid=%s obj=%p vt=%p vtMod=%s vt_unreadable", source, gs, obj, (void*)vt, vtMod);
+            snprintf(detail, sizeof(detail), "source=%s iid=%s obj=%p vt=%p vtMod=%s vt_unreadable",
+                source, gs, obj, (void*)vt, vtMod);
         }
+        Log("qi.new_device_iid %s", detail);
+        AcquireSRWLockExclusive(&g_seenIidLock);
+        g_seenDeviceIidDetails.push_back(detail);
+        ReleaseSRWLockExclusive(&g_seenIidLock);
     } else {
         Log("qi.new_iid source=%s iid=%s obj=%p", source, gs, obj);
     }

@@ -247,15 +247,32 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - **CmdList vtable evidence**: all DRED cmdLists (in-flight and queued) report `vt=00007FFABB9C0210 vtMod=D3D12Core.dll Reset=00007FFABB81F560 mod=D3D12Core.dll SetPSO=00007FFABB821400 mod=D3D12Core.dll`. All `pso_state=not_tracked tracked_total=1`. Tracked sample is `00007FFB4DF6B000 set=0 reset=0` (suspicious, not a real game cmdList).
 - **Interpretation (evidence-based)**: real game command lists share a D3D12Core.dll vtable and are never seen by our CreateCommandList/CreateCommandList1/Reset/SetPSO hooks. Our patched device CreateCommandList slot fired once but produced only the suspicious tracked entry. Most likely gap: command lists created through an unpatched device interface/vtable path (e.g. Device6/8/10+ not in our QI list, or interface QI'd after install) or an internal creation path. This is a hook-coverage finding, not a root-cause finding.
 
+## Repro 2026-11-27 19:55:18 local (complete QI IID inventory)
+
+- **Artifacts**: `d3d12_proxy.log`, `d3d12_crash_summaries.log` (full IID list persisted), `CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **19:55:10, 19:55:10, 19:55:18**. Application Error 1000 at **19:55:28**, `forzahorizon6.exe+0x493ab05`, `0xc0000005`.
+- **CrashReport.xml**: same fatal signature (`0x887a0006` / `0x887a0005`, `STACK_HASH 0xe7a0669b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|ProceduralUseZPrepass`. VRAM 4,329,881,600 / 7,645,167,616 - not exhausted.
+- **Counters**: `cmdListCreate=1 cmdListCreate1=0 cmdListPatch=1 cmdListReset=0 cmdListSetPSO=0 cmdListTracked=1 execUntrackedSamples=10018 cl1Patched=1 qiCalls=1637981 qiNewIids=16`.
+- **DRED shape**: nodes 100-117 incomplete at `BeginCommandList(46)` (rawLast=0), no draw-level boundary in this capture. Node 99 completed. DRED cmdLists remain `vtMod=D3D12Core.dll`, Reset/SetPSO in D3D12Core.dll, `pso_state=not_tracked tracked_total=1`.
+- **Complete QI IID inventory** (16): Device1-5,7,9, base Device, Device8 `{9218E6BB-F944-4F7E-A75C-B1B2C7B701F3}`, Device10 `{517F8718-AA66-49F9-B02B-A7AB89C06031}`, ID3D12Object, ID3D12DeviceConfiguration, DRED1, and 3 unknown/private IIDs (`FFFFFFFF-335A-4BC5-9DE9-43D8FB7777AE`, `DE18EF3A-2089-4936-A3F3-EC787AC6A40D`, `8F1C0E3C-FAE3-4A82-B098-BFE1708207FF`).
+- **Verified instrumentation bug**: `kDeviceIIDs` had wrong GUID bytes for Device6/8/10 (SDK 10.0.26100.0). Real Device8/10 were queried but misclassified as generic IIDs; no `qi.new_device_iid` detail (vt/CL[5]/CL1[51] module owners) was captured. Install probe also used wrong IIDs, so "absent at install" is not proven for real 6/8/10.
+
+## Observation-only build deployed (post-19:55:18)
+
+- Corrected Device6/8/10 IIDs to SDK 10.0.26100.0. Added Device11-14 as known-device recognition for observation only (no install probe/patch).
+- `Hook_QI` now stores durable first-seen device-IID details (`vt/vtMod/CL[5]/CL1[51] mod`) and dumps them at capture to proxy log and `d3d12_crash_summaries.log`.
+- Capture-time observation-only `QueryInterface` probe for Device6/8/10/11/12/13/14 logs vtable/module/CL slot owners; no patching.
+- **No new creation hooks. No vtable patching added. DRED/breadcrumb capture unchanged.**
+
 ## Status
 
-- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. Draw-level DRED boundaries visible across Track pass families.
-- **Confirmed**: tracking gap is systemic and now explained at vtable level: executed/DRED cmdLists are D3D12Core.dll objects (`vt=...D3D12Core.dll`) not intercepted by current hooks; execUntrackedSamples high, create/reset/setPSO near zero.
-- **Not confirmed**: exact cmdList creation path; root cause; last incomplete draw is boundary only.
+- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. Draw-level DRED boundaries visible in most captures; 19:55:18 had BeginCommandList-stuck incomplete nodes.
+- **Confirmed**: tracking gap is systemic. Executed/DRED cmdLists are D3D12Core.dll objects (`vtMod=D3D12Core.dll`, Reset/SetPSO in D3D12Core.dll), not intercepted by current hooks; execUntrackedSamples high, create/reset/setPSO near zero.
+- **Confirmed**: FH6 queried real Device8 and Device10 IIDs. Their CL/CL1 slot ownership is **unknown until next observation-only capture** due to prior IID-constant bug.
+- **Not confirmed**: Device8/10 (or any other interface) is the cmdList creation path; root cause; last incomplete draw is boundary only.
 
 ## Next actionable steps
 
-1. **Verify device interface coverage at runtime**: enumerate/QI all D3D12 device interfaces available on this runtime (including Device6,8,10+) and log their vtable/slot 5/slot 51 pointers. Determine which vtable FH6 actually calls for CreateCommandList/CreateCommandList1 before patching.
-2. **Verify post-install QI**: hook device QueryInterface (slot 0, runtime-stable) minimally to log first-seen IIDs after install; if FH6 QIs Device10+ later, we must patch that vtable at QI time.
-3. **Verify creation path**: once the right device vtable is identified, confirm interception by counter/log before adding PSO correlation. No blind slot guessing.
-4. **After tracking works**: correlate last_pso -> PSO metadata/shaders across captures; look for common PSO/shader/resource/sync pattern.
+1. **Next capture with observation-only build**: inspect `qi.seen_device_iids` / `qi.device_iid[n]` and `device.capture_probe` lines. Determine if Device8/10/11-14 CL[5]/CL1[51] point into `d3d12.dll` (wrapper) or `D3D12Core.dll`/other. Do not patch yet.
+2. **Correlate passively**: compare device CL slot owners with DRED cmdList vtable module (`D3D12Core.dll ...0210` family). If a queried device interface exposes CL creation in D3D12Core and is unpatched, that is the verified interception candidate.
+3. **Only after verification**: patch the specific verified creation path, confirm `cmdListCreate/Create1/Reset/SetPSO` counters rise and DRED cmdLists become tracked, then add PSO correlation.
