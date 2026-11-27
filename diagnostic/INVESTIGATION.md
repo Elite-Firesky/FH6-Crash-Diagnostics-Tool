@@ -301,47 +301,79 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - Fixed `kDev_CreateCommandList` 5->12. No slot-5 CreateCommandList interpretation. No cmdList vtable patching until layout validated.
 - Hooks record durable first-hit: riid/type/nodeMask/flags/ptr/vt/module/Reset/SetPSO observation/initialPSO/patchedObject=0.
 - Capture/crash summary: first-hit emit + submit-ring correlation + DRED pointer-match log. DRED/breadcrumb/RLE unchanged.
-## Phase 2 — PSO tracking (deployed, pending crash validation)
+## Phase 2 - PSO tracking (validated 21:15:57)
 
-### Audit (SDK 10.0.26100.0, `d3d12.h`) — CONFIRMED
+### Audit (SDK 10.0.26100.0, `d3d12.h`) - CONFIRMED
 
 - `ID3D12GraphicsCommandList` vtable base: 0-2 IUnknown, 3-6 ID3D12Object, 7 ID3D12DeviceChild::GetDevice, 8 ID3D12CommandList::GetType, 9 Close, **10 Reset**, 11 ClearState, 12 DrawInstanced, 13 DrawIndexedInstanced, ... **25 SetPipelineState** ...
 - `ID3D12GraphicsCommandList1..10` inherit linearly; header scan confirms none redeclare `Reset` or `SetPipelineState`. Inherited slots 10/25 remain valid.
 - RIIDs (SDK): GCL `{5B160D0F-...A455}`, GCL1 `{553103FB-...7CA7}`, GCL2 `{38C3E585-...2A28}`, GCL3 `{6FDA83A7-...6B3D}`, GCL4 `{8754318E-...4874}`, GCL5 `{55050859-...44EA}`, GCL6 `{C3827890-...0F80}`, GCL7 `{DD171223-...E2C1}`, GCL8 `{EE936EF9-...CE51}`, GCL9 `{34ED2808-...59E1}`, GCL10 `{7013C015-...8ACC}`.
 - CreateCommandList returns object for requested riid; we only patch when `type==DIRECT||BUNDLE` and riid is known GCL IID. COPY/COMPUTE/VIDEO not patched.
 - Reset takes `(pAllocator, pInitialState)` and sets initial PSO; SetPipelineState takes `(pPipelineState)`. Hook signatures/calling conventions match.
-- CmdList pointer identity is object identity; reuse possible — on create we reset counts/timestamps. No Release hook (lifetime/destruction not fully observable; limitation).
+- CmdList pointer identity is object identity; reuse possible - on create we reset counts/timestamps. No Release hook (lifetime/destruction not fully observable; limitation).
 
 ### Implementation (minimal)
 
-- `PatchCommandList` now patches validated graphics cmdlists only: QI (observation), Reset (slot 10), SetPipelineState (slot 25). Stores CmdListState: vtable, type, riid, lastPSO, setCount, resetCount, createQpc, lastResetQpc, lastSetPsoQpc.
+- `PatchCommandList` patches validated graphics cmdlists only: QI (observation), Reset (slot 10), SetPipelineState (slot 25). Stores CmdListState: vtable, type, riid, lastPSO, setCount, resetCount, createQpc, lastResetQpc, lastSetPsoQpc.
 - Hooks preserve original call/return; no per-draw logging; bounded SRWLOCK-protected map.
-- DRED capture logs tracked state: `pso_state=tracked last_pso=... set_count=... reset_count=... type=... riid=... createQpc=... lastResetQpc=... lastSetPsoQpc=... vt=...` plus existing PSO info lookup and submit-ring correlation. DRED breadcrumbs/RLE unchanged.
+- DRED capture logs tracked state and submit-ring correlation. DRED breadcrumbs/RLE unchanged.
+
+### 21:15:57 runtime validation (CONFIRMED plumbing, PARTIAL correlation value)
+
+- Crash: nvlddmkm 153 21:15:48/49/57, App Error 21:15:59. `0x887A0006/0x887A0005`, `STACK_HASH 0xe7a0669b`, bucket `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances`, VRAM 3.30/7.65 GB.
+- Counters: `cmdListCreate=149 cmdListCreate1=0 cmdListPatch=104 cmdListReset=259768 cmdListSetPSO=6113433 cmdListTracked=104 execUntrackedSamples=10 cl1Patched=1`.
+- DRED node 56 (draw-boundary in-flight): `cmdList=00000143DFF67900 vt=00007FFAFBC40210 vtMod=D3D12Core.dll` (Reset/SetPSO hooked to `d3d12.dll`), `pso_state=tracked last_pso=0000000000000000 set_count=62628 reset_count=2161 type=0 riid={DD171223-...E2C1}`. Submit matches: `exec=71342 qseq=68507 queue=00000142D9C72E10 batch=25 qpc=822773962138` (+3 older).
+- **Reuse gap (CONFIRMED)**: `lastSetPsoQpc=822773928732 < submit qpc=822773962138 < lastResetQpc=822773974924`. CmdList Reset after submission overwrote live last_pso to null. Normal D3D12 reuse.
+
+## Phase 3 - Submit-time PSO correlation (deployed, pending crash validation)
+
+### Audit
+
+- `CmdListSubmit` ring: fixed 4096 entries, `g_submitRingLock` SRWLOCK. Previously cmdList/queue/exec/qseq/qpc/batch only.
+- `RecordCmdListSubmits` called in `Hook_ExecuteCommandLists` before forwarding to real queue; held `g_submitRingLock` exclusive.
+- `Hook_CLReset`/`Hook_CLSetPipelineState` mutate only `g_cmdListState` under `g_cmdListStateLock` exclusive. No submit-ring mutation.
+- `LogCmdListSubmitCorrelation` reads submit ring under shared lock; `LogCmdListPsoState` reads cmdList state under shared lock. No nested lock ordering before change.
+- DRED capture calls correlation then live PSO state reporting.
+
+### Implementation (minimal)
+
+- **Extended `CmdListSubmit`** with immutable submit-time snapshot: `submitPso`, `submitSetCount`, `submitResetCount`, `submitLastSetPsoQpc`, `submitLastResetQpc`, `submitType`, `submitTracked`.
+- **`RecordCmdListSubmits`** takes `g_cmdListStateLock` shared, then `g_submitRingLock` exclusive, snapshots CmdListState per submitted cmdList into ring record, releases. Snapshot copied into ring slot and never modified by later Reset/SetPSO. Lock ordering: cmdListState shared -> submitRing exclusive; no reverse ordering exists.
+- **`LogCmdListSubmitCorrelation`** reports `submit_correlation=found`, selection rule `most_recent_in_ring`, per-match submit-time PSO/set/reset/qpcs/type/tracked and `submit_pso_info` from PSO map when available. Marks first match `selected=1`; reports ambiguity when multiple matches exist.
+- **`LogCmdListPsoState`** labels live state as `live_pso_state`/`live_last_pso` and emits `note=live_state_may_be_overwritten_by_reuse_prefer_submit_match`. Submit-time correlation is primary DRED-to-PSO evidence.
+- No DRED breadcrumb/RLE/context-mapping changes. No new interception points. No NVAPI/D3D12Core patching. No unbounded allocation/logging.
+
+### Synchronization / lifetime
+
+- Submit snapshot immutable after ring record write. Later Reset/SetPSO update only `g_cmdListState`, not ring entries.
+- Ring fixed-size (4096); old entries overwritten by head advance. Correlation reports `not_found_in_recent_4096` when absent - bounded-history limitation, reported explicitly.
+- CmdList pointer reuse: each ExecuteCommandLists records an independent snapshot. Historical records intact until ring overwrites them.
+- `RecordCmdListSubmits` holds cmdListState shared during snapshot copy, preventing concurrent Reset/SetPSO mutation for consistent snapshot; writes ring under submitRing exclusive.
 
 ### Build / deploy
 
-- **Build**: VS2022 BuildTools x64, clean (macro warnings only). `d3d12.dll` deployed **9:04:31 PM 2026-11-27**.
+- **Build**: VS2022 BuildTools x64, clean (preexisting macro warnings only).
+- **Deployed**: `d3d12.dll` to FH6 game dir **9:21:27 PM 2026-11-27**.
 - **Changed files**: `diagnostic/fh6_proxy/d3d12_proxy.cpp`, `diagnostic/fh6_proxy/d3d12.dll`, `diagnostic/INVESTIGATION.md`.
 
-### Runtime verification — PENDING next crash
+### Runtime validation - PENDING next crash
 
-1. CreateCommandList hits correspond to real D3D12Core graphics cmdLists — **CONFIRMED** (20:54:06).
-2. Reset and SetPipelineState hooks actually fire — **PENDING**.
-3. Tracked pointers match ExecuteCommandLists pointers — **PENDING**.
-4. Tracked pointers match DRED node pointers in crash — **PENDING**.
-5. Last-bound PSO captured for incomplete cmdList — **PENDING**.
-6. No new instability/material crash-frequency change — **PENDING**.
+1. Submit-time snapshots survive subsequent Reset calls - **STRUCTURALLY GUARANTEED / RUNTIME PENDING**.
+2. DRED nodes resolve to historical submit with submit-time PSO - **PENDING**.
+3. Selected submission reported with confidence/ambiguity - **IMPLEMENTED / PENDING**.
+4. DRED breadcrumbs/RLE/context mapping unchanged - **CODE-UNCHANGED / PENDING runtime sanity**.
+5. No new instability/material crash-frequency change - **PENDING**.
 
 ## Status
 
 - **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. DRED boundaries captured; not root cause.
 - **Confirmed**: slot-5 bug invalidated old public-path negative. Slot 12 corrected.
-- **Confirmed (Outcome A, 20:54:06)**: public CreateCommandList returns real D3D12Core DIRECT GCL/GCL7 cmdLists with same vtable as DRED (`...0210` family).
-- **Implemented, pending validation**: minimal PSO tracking for validated graphics cmdLists.
+- **Confirmed (Outcome A, 20:54:06)**: public CreateCommandList returns real D3D12Core DIRECT GCL/GCL7 cmdLists with same vtable as DRED (`...0210`).
+- **Confirmed (21:15:57)**: Reset/SetPSO hooks fire; tracked pointers correlate to ExecuteCommandLists/DRED. Live last_pso stale due post-submit Reset reuse.
+- **Implemented, pending validation**: submit-time PSO snapshots in ExecuteCommandLists ring; DRED reports submit-time PSO as primary correlation.
 
 ## Remaining unknowns
 
-- Whether Reset/SetPSO hooks fire on real FH6 cmdLists and correlate to DRED in-flight node.
-- Last-bound PSO identity on incomplete DRED cmdList.
-- PSO->shader/resource correlation after PSO pointer is captured.
+- Submit-time PSO for in-flight DRED cmdList in next crash.
+- PSO->shader/resource correlation after reliable PSO pointer capture.
 - Root cause of DEVICE_HUNG.

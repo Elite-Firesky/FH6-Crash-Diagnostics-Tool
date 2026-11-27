@@ -397,12 +397,20 @@ static std::atomic<uint64_t> g_lastExecSubmitQpc{0}; // QPC at ExecuteCommandLis
 static std::atomic<uint64_t> g_lastHeartbeatTick{0};
 
 struct CmdListSubmit {
-    void* cmdList;
-    void* queue;
-    uint64_t execNum;
-    uint64_t qseq;
-    uint64_t qpc;
-    UINT batchSize;
+    void* cmdList = nullptr;
+    void* queue = nullptr;
+    uint64_t execNum = 0;
+    uint64_t qseq = 0;
+    uint64_t qpc = 0;
+    UINT batchSize = 0;
+    // Submit-time snapshot - immutable after record. Never overwritten by later Reset/SetPSO.
+    void* submitPso = nullptr;
+    uint64_t submitSetCount = 0;
+    uint64_t submitResetCount = 0;
+    uint64_t submitLastSetPsoQpc = 0;
+    uint64_t submitLastResetQpc = 0;
+    int submitType = -1;
+    bool submitTracked = false;
 };
 static constexpr size_t kSubmitRingSize = 4096;
 static CmdListSubmit g_submitRing[kSubmitRingSize];
@@ -412,6 +420,10 @@ static SRWLOCK g_submitRingLock = SRWLOCK_INIT;
 
 static void RecordCmdListSubmits(ID3D12CommandQueue* queue, uint64_t execNum, uint64_t qseq, uint64_t qpc, UINT num, ID3D12CommandList* const* lists) {
     if (!lists || num == 0) return;
+    // Snapshot cmdList state under shared lock. Lock ordering: submitRing exclusive is taken below;
+    // cmdListState shared is taken here only - no reverse ordering exists elsewhere.
+    // Snapshots are copied into ring records and are never mutated by Reset/SetPSO.
+    AcquireSRWLockShared(&g_cmdListStateLock);
     AcquireSRWLockExclusive(&g_submitRingLock);
     for (UINT i = 0; i < num; i++) {
         CmdListSubmit& s = g_submitRing[g_submitRingHead];
@@ -421,10 +433,29 @@ static void RecordCmdListSubmits(ID3D12CommandQueue* queue, uint64_t execNum, ui
         s.qseq = qseq;
         s.qpc = qpc;
         s.batchSize = num;
+        s.submitPso = nullptr;
+        s.submitSetCount = 0;
+        s.submitResetCount = 0;
+        s.submitLastSetPsoQpc = 0;
+        s.submitLastResetQpc = 0;
+        s.submitType = -1;
+        s.submitTracked = false;
+        auto it = g_cmdListState.find(s.cmdList);
+        if (it != g_cmdListState.end()) {
+            const CmdListState& st = it->second;
+            s.submitPso = st.lastPSO;
+            s.submitSetCount = st.setCount;
+            s.submitResetCount = st.resetCount;
+            s.submitLastSetPsoQpc = st.lastSetPsoQpc;
+            s.submitLastResetQpc = st.lastResetQpc;
+            s.submitType = st.type;
+            s.submitTracked = true;
+        }
         g_submitRingHead = (g_submitRingHead + 1) % kSubmitRingSize;
         if (g_submitRingCount < kSubmitRingSize) g_submitRingCount++;
     }
     ReleaseSRWLockExclusive(&g_submitRingLock);
+    ReleaseSRWLockShared(&g_cmdListStateLock);
 }
 
 struct QueueMeta { void* queue = nullptr; std::atomic<int> type{-1}; std::atomic<uint64_t> seq{0}; };
@@ -763,12 +794,23 @@ static void LogCmdListSubmitCorrelation(DredBudget& budget, UINT nodeIdx, void* 
         DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_correlation=not_found_in_recent_%u", nodeIdx, cmdList, (unsigned)kSubmitRingSize);
         return;
     }
+    DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_correlation=found matches=%u selected=0 rule=most_recent_in_ring", nodeIdx, cmdList, (unsigned)matchCount);
     for (uint32_t i = 0; i < matchCount && i < 4; i++) {
         const CmdListSubmit& s = matches[i];
-        DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] exec=%llu qseq=%llu queue=%p qpc=%llu batch=%u",
-            nodeIdx, cmdList, (unsigned)i, (unsigned long long)s.execNum, (unsigned long long)s.qseq, s.queue, (unsigned long long)s.qpc, (unsigned)s.batchSize);
+        DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u]%s exec=%llu qseq=%llu queue=%p qpc=%llu batch=%u tracked=%u submit_pso=%p submit_set=%llu submit_reset=%llu submit_lastSetPsoQpc=%llu submit_lastResetQpc=%llu submit_type=%d",
+            nodeIdx, cmdList, (unsigned)i, (i == 0 ? " selected=1" : ""),
+            (unsigned long long)s.execNum, (unsigned long long)s.qseq, s.queue, (unsigned long long)s.qpc, (unsigned)s.batchSize,
+            s.submitTracked ? 1u : 0u, s.submitPso,
+            (unsigned long long)s.submitSetCount, (unsigned long long)s.submitResetCount,
+            (unsigned long long)s.submitLastSetPsoQpc, (unsigned long long)s.submitLastResetQpc, s.submitType);
+        if (s.submitTracked && s.submitPso) {
+            std::string psoInfo = GetPsoInfo(s.submitPso);
+            if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] submit_pso_info=%s", nodeIdx, cmdList, (unsigned)i, psoInfo.c_str());
+            else DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] submit_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList, (unsigned)i);
+        }
     }
-    if (matchCount > 4) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_matches_omitted=%u", nodeIdx, cmdList, (unsigned)(matchCount - 4));
+    if (matchCount > 4) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_matches_omitted=%u ambiguity=additional_matches_not_reported", nodeIdx, cmdList, (unsigned)(matchCount - 4));
+    if (matchCount > 1) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_correlation_ambiguity=multiple_matches most_recent_selected=1", nodeIdx, cmdList);
 }
 static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) {
     if (!cmdList) return;
@@ -809,12 +851,12 @@ static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) 
     CmdListState st = it->second;
     ReleaseSRWLockShared(&g_cmdListStateLock);
     std::string psoInfo = GetPsoInfo(st.lastPSO);
-    DredLogf(budget, "DRED_AB1[%u] cmdList=%p pso_state=tracked last_pso=%p set_count=%llu reset_count=%llu type=%d riid=%s createQpc=%llu lastResetQpc=%llu lastSetPsoQpc=%llu vt=%p",
+    DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_state=tracked live_last_pso=%p live_set_count=%llu live_reset_count=%llu type=%d riid=%s createQpc=%llu live_lastResetQpc=%llu live_lastSetPsoQpc=%llu vt=%p note=live_state_may_be_overwritten_by_reuse_prefer_submit_match",
         nodeIdx, cmdList, st.lastPSO, (unsigned long long)st.setCount, (unsigned long long)st.resetCount,
         st.type, st.riid[0] ? st.riid : "unavailable",
         (unsigned long long)st.createQpc, (unsigned long long)st.lastResetQpc, (unsigned long long)st.lastSetPsoQpc, st.vtable);
-    if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso_info=%s", nodeIdx, cmdList, psoInfo.c_str());
-    else if (st.lastPSO) DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList);
+    if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_info=%s", nodeIdx, cmdList, psoInfo.c_str());
+    else if (st.lastPSO) DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList);
 }
 
 
