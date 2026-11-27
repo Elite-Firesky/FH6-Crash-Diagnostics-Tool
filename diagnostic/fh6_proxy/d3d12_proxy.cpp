@@ -1613,8 +1613,12 @@ static bool PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initial
         }
     }
     Patch(vt, 0, (void*)Hook_QI, g_mQI); // observation only
-    Patch(vt, kCL_Reset, (void*)Hook_CLReset, g_mCLReset);
-    Patch(vt, kCL_SetPipelineState, (void*)Hook_CLSetPipelineState, g_mCLSetPipelineState);
+    bool pReset = Patch(vt, kCL_Reset, (void*)Hook_CLReset, g_mCLReset);
+    bool pSetPso = Patch(vt, kCL_SetPipelineState, (void*)Hook_CLSetPipelineState, g_mCLSetPipelineState);
+    bool patched = pReset && pSetPso;
+    if (!patched) {
+        Log("cmdList.patch_fail cl=%p vt=%p pReset=%u pSetPso=%u source=%s riid=%s", (void*)cl, (void*)vt, pReset?1u:0u, pSetPso?1u:0u, source?source:"?", riidStr?riidStr:"?");
+    }
     AcquireSRWLockExclusive(&g_cmdListStateLock);
     CmdListState& st = g_cmdListState[(void*)cl];
     st.vtable = (void*)vt;
@@ -1627,7 +1631,7 @@ static bool PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initial
     st.lastResetQpc = 0;
     st.lastSetPsoQpc = 0;
     ReleaseSRWLockExclusive(&g_cmdListStateLock);
-    return true;
+    return patched;
 }
 
 using PFN_CreateCommandList = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
