@@ -226,17 +226,25 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
   - **PSO state: `pso_state=not_tracked`** for node 95 and all other incomplete nodes.
 - **Deployment check**: game dir `d3d12.dll` is same size/timestamp as rebuilt diagnostic DLL (222,720 bytes, 5:58:04 PM) - not a deployment-miss explanation. Tracking gap persists despite CreateCommandList1 hook.
 
+## Repro 2026-11-27 18:40:55 local (tracking-gap evidence)
+
+- **Artifacts**: `d3d12_proxy.log` (1,060,652 bytes), `d3d12_crash_summaries.log` (221 bytes), `CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **18:40:46, 18:40:47, 18:40:55**. Application Error 1000 at **18:40:57**, `forzahorizon6.exe+0x493ab05`, `0xc0000005`, pid `0x28a0`.
+- **CrashReport.xml**: same fatal signature (`0x887a0006` / `0x887a0005`, `STACK_HASH 0xe7a0669b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|DecalOpaque|Presentation11::TrackPresentation11::RenderModelInstances`. VRAM 4,386,144,256 / 7,645,167,616 - not exhausted.
+- **Proxy/summary counters**: `cmdListCreate=0 cmdListCreate1=0 cmdListPatch=1 cmdListReset=0 cmdListSetPSO=0 cmdListTracked=1 execUntrackedSamples=4594` (plus `cl1Patched` in next build). No first-hit CreateCommandList/CreateCommandList1/Reset/SetPipelineState logs found.
+- **In-flight node 87**: `cmdList=000002B63F1D6DE0 cmdQueue=000002BFD235D4F0 count=1499 contexts=34 incomplete=1`, `rawLast=1400 next-not-completed idx=1400 op=DrawIndexedInstanced(4)`. Context at draw 1400 is inside `DecalOpaque`/`Presentation11::TrackPresentation11::RenderModelInstances` scope (ctx index 1163/1164), consistent with bucket. Submit correlation `exec=219655 qseq=204380 queue=000002BFD235D4F0 batch=45`.
+- **Tracking gap evidence**: node 87 `pso_state=not_tracked tracked_total=1`. The only tracked sample was `cmdList=00007FFB4DF6B000 last_pso=0000000000000000 set=0 reset=0` (suspicious module-like address; not the in-flight cmdList). `execUntrackedSamples=4594` shows many cmdLists passed through ExecuteCommandLists but were not in tracking map. This strongly indicates command-list creation/reset/PSO hooks are not intercepting FH6's real command lists.
+- **Code bug noted**: `Hook_CreateCommandList` was missing `cmdListCreate` counter/first-hit increment (fixed after this capture). That does not explain cmdListCreate1=0, Reset/SetPSO=0, or 4594 exec-untracked samples.
+
 ## Status
 
-- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG` with nvlddmkm 153, VRAM not exhausted. Buckets implicate Track render passes (`Model Instances ATC`, `ProceduralUseZPrepass`, `Model Instances`).
-- **Confirmed**: draw-level DRED boundaries visible. 18:14:23 capture: node 95, `ProceduralUseZPrepass`, `next-not-completed idx=299 DrawIndexedInstanced(4)`, exec 308105/qseq 285702.
-- **Not confirmed**: PSO/shader/resource state at the in-flight draw. `pso_state=not_tracked` persists for all incomplete nodes in 18:14:23 despite CreateCommandList/CreateCommandList1 hooks deployed. `DRED_PF1 vaddr=0x0`.
-- **Strategy (per user direction)**: stop treating each crash as isolated; maximize info per capture and correlate across captures for a common failure mechanism. Last incomplete draw is a boundary, not proof of root cause.
+- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. Draw-level DRED boundaries visible across Track pass families (`Model Instances ATC`, `ProceduralUseZPrepass`, `Model Instances`, `DecalOpaque/RenderModelInstances`).
+- **Confirmed diagnostic**: PSO/command-list tracking is currently ineffective for real game cmdLists (18:40:55 capture: create/create1/reset/setPSO all 0, tracked_total=1, execUntrackedSamples=4594). Closing this gap is the top blocker.
+- **Not confirmed**: root cause; last incomplete draw is boundary only. `DRED_PF1 vaddr=0x0`.
 
 ## Next actionable steps
 
-1. **Close PSO tracking gap with evidence (priority)**: new DEVICE_REMOVED counters log `cmdListCreate/Create1/Patch/Reset/SetPSO/cmdListTracked/execUntrackedSamples`. First-hit logs confirm whether CreateCommandList/CreateCommandList1/Reset/SetPipelineState hooks fire. On capture, not-tracked DRED nodes now dump `tracked_total` and up to 8 tracked cmdList samples. Use this to determine if hooks never fire, fire but miss the specific cmdLists, or track different objects than DRED reports.
-2. **PSO metadata correlation**: PSO pointer->desc map (bounded 16k) stores graphics/compute PSO info at creation; capture logs `last_pso_info` when last_pso is known. If last_pso resolves, compare shader hashes/desc across captures.
-3. **Cross-capture commonality**: append-only `d3d12_crash_summaries.log` written per capture next to proxy log. Compare incomplete-node pass/context, op, queue, submit, last_pso (once tracked), shader hashes, and bucket across all captures before attributing to a specific draw.
-4. **Max info per failure**: keep RLE compaction, budget prioritization, submit correlation, and persistent summary. Avoid rebuild-per-hypothesis; add only evidence-driven, low-overhead instrumentation.
-5. **If tracking still misses**: inspect actual command-list creation/ownership paths on FH6/D3D12Core 1.619.2.0 at runtime (QI/wrapping/external lists) before adding more hooks. Do not guess vtable slots.
+1. **Find where real cmdLists are created/used**: instrument InstallDeviceHooks to log QI'd interfaces, vtable addresses, and whether CreateCommandList/CreateCommandList1 slots were patched. Log a one-time sample of cmdList pointers seen in ExecuteCommandLists vs. tracked map. Verify if FH6 uses ID3D12Device4/9/10 CreateCommandList1, or wrapped/externally-created command lists.
+2. **Runtime vtable verification**: confirm actual vtable slot targets on FH6's D3D12Core 1.619.2.0 device/command-list objects before adding hooks. Do not guess slots.
+3. **Alternative correlation path**: if cmdList hooks remain unreliable, correlate via ExecuteCommandLists cmdList pointer + DRED node cmdList + queue/qseq, and capture PSO info by hooking PSO creation more completely (store all PSO metadata; already done) and exploring command-list state via D3D12 debug-layer/markers only if low-risk. Avoid invasive per-draw hooks until creation path is understood.
+4. **Cross-capture**: keep accumulating boundaries with persistent crash summary; look for shared pass/queue/op patterns, but treat as correlation, not causation.

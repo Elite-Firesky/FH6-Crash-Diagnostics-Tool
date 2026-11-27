@@ -901,7 +901,7 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
     AcquireSRWLockShared(&g_cmdListStateLock);
     cmdListTracked = g_cmdListState.size();
     ReleaseSRWLockShared(&g_cmdListStateLock);
-    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu",
+    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu cl1Patched=%u",
         (unsigned long)reason,
         (unsigned long long)g_execCount.load(std::memory_order_relaxed),
         (unsigned long long)g_lastExecSubmitQpc.load(std::memory_order_relaxed),
@@ -912,7 +912,8 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         (unsigned long long)g_cmdListResetHits.load(std::memory_order_relaxed),
         (unsigned long long)g_cmdListSetPsoHits.load(std::memory_order_relaxed),
         (unsigned long long)cmdListTracked,
-        (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed));
+        (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed),
+        (unsigned)(g_patchCL1First.load(std::memory_order_relaxed) ? 1u : 0u));
 
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1), (void**)&dred1)) && dred1) {
@@ -1151,7 +1152,7 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
             SYSTEMTIME st{};
             GetLocalTime(&st);
             int n = snprintf(line, sizeof(line),
-                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] reason=0x%08lx exec=%llu lastExecQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu\r\n",
+                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] reason=0x%08lx exec=%llu lastExecQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu cl1Patched=%u\r\n",
                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
                 (unsigned long)reason,
                 (unsigned long long)g_execCount.load(std::memory_order_relaxed),
@@ -1163,7 +1164,8 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
                 (unsigned long long)g_cmdListResetHits.load(std::memory_order_relaxed),
                 (unsigned long long)g_cmdListSetPsoHits.load(std::memory_order_relaxed),
                 (unsigned long long)cmdListTracked,
-                (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed));
+                (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed),
+        (unsigned)(g_patchCL1First.load(std::memory_order_relaxed) ? 1u : 0u));
             if (n > 0) { DWORD wr = 0; WriteFile(hf, line, (DWORD)n, &wr, nullptr); }
             CloseHandle(hf);
         }
@@ -1299,6 +1301,8 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList(ID3D12Device* self, UINT
     if (!o) return E_FAIL;
     HRESULT hr = o(self, nodeMask, type, alloc, initialState, riid, ppCommandList);
     if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+        g_cmdListCreateHits.fetch_add(1, std::memory_order_relaxed);
+        { bool e=false; if (g_cmdListCreateFirst.compare_exchange_strong(e,true)) Log("cmdList: first CreateCommandList hit cmdList=%p initialPSO=%p", *ppCommandList, (void*)initialState); }
         PatchCommandList((ID3D12CommandList*)*ppCommandList, initialState);
     }
     return hr;
