@@ -344,6 +344,8 @@ static std::atomic<bool> g_cmdListResetFirst{false};
 static std::atomic<bool> g_cmdListSetPsoFirst{false};
 static std::atomic<uint64_t> g_execUntrackedCmdListSamples{0};
 static std::atomic<bool> g_patchCL1First{false};
+static char g_installSummary[1024] = {};
+static std::atomic<bool> g_installSummarySet{false};
 static std::unordered_map<void*, std::string> g_psoInfo;
 static SRWLOCK g_psoInfoLock = SRWLOCK_INIT;
 static const size_t kMaxPsoInfo = 16384;
@@ -609,6 +611,23 @@ static const char* SafeStrA(const char* p, char* buf, size_t bufSz) {
     return buf;
 }
 
+static const char* ModNameFromPtr(void* p, char* buf, size_t bufSz) {
+    if (!p || !buf || bufSz == 0) return "(null)";
+    HMODULE hm = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)p, &hm) || !hm) {
+        snprintf(buf, bufSz, "(unknown)");
+        return buf;
+    }
+    char path[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameA(hm, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) { snprintf(buf, bufSz, "(unknown)"); return buf; }
+    const char* base = strrchr(path, '\\');
+    const char* fwd = strrchr(path, '/');
+    base = (base > fwd) ? base + 1 : (fwd ? fwd + 1 : path);
+    snprintf(buf, bufSz, "%s", base);
+    return buf;
+}
+
 static void LogWide(const char* prefix, const wchar_t* p) {
     if (!p) { Log("%s(null)", prefix); return; }
     if (!IsReadable(p, sizeof(wchar_t))) { Log("%s(unreadable)", prefix); return; }
@@ -687,9 +706,18 @@ static void LogCmdListSubmitCorrelation(DredBudget& budget, UINT nodeIdx, void* 
 }
 static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) {
     if (!cmdList) return;
+    void** vt = nullptr; char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
+    if (IsReadable(cmdList, sizeof(void*))) vt = *(void***)cmdList;
+    if (vt && IsReadable(vt, sizeof(void*) * 30)) {
+        ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+        ModNameFromPtr(vt[kCL_Reset], rsMod, sizeof(rsMod));
+        ModNameFromPtr(vt[kCL_SetPipelineState], spMod, sizeof(spMod));
+        DredLogf(budget, "DRED_AB1[%u] cmdList=%p vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s", nodeIdx, cmdList, (void*)vt, vtMod, vt[kCL_Reset], rsMod, vt[kCL_SetPipelineState], spMod);
+    } else {
+        DredLogf(budget, "DRED_AB1[%u] cmdList=%p vt=<unreadable>", nodeIdx, cmdList);
+    }
     AcquireSRWLockShared(&g_cmdListStateLock);
     auto it = g_cmdListState.find(cmdList);
-    CmdListState st = it->second;
     if (it == g_cmdListState.end()) {
         size_t tracked = g_cmdListState.size();
         struct Sample { void* cl; void* pso; uint64_t set; uint64_t reset; };
@@ -708,6 +736,7 @@ static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) 
         }
         return;
     }
+    CmdListState st = it->second;
     ReleaseSRWLockShared(&g_cmdListStateLock);
     std::string psoInfo = GetPsoInfo(st.lastPSO);
     DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso=%p set_count=%llu reset_count=%llu", nodeIdx, cmdList, st.lastPSO, (unsigned long long)st.setCount, (unsigned long long)st.resetCount);
@@ -914,6 +943,8 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         (unsigned long long)cmdListTracked,
         (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed),
         (unsigned)(g_patchCL1First.load(std::memory_order_relaxed) ? 1u : 0u));
+
+    Log("device.install %s", g_installSummary[0] ? g_installSummary : "(not_set)");
 
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1), (void**)&dred1)) && dred1) {
@@ -1167,6 +1198,11 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
                 (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed),
         (unsigned)(g_patchCL1First.load(std::memory_order_relaxed) ? 1u : 0u));
             if (n > 0) { DWORD wr = 0; WriteFile(hf, line, (DWORD)n, &wr, nullptr); }
+            if (g_installSummary[0]) {
+                char line2[1280];
+                int n2 = snprintf(line2, sizeof(line2), "  device.install %s\r\n", g_installSummary);
+                if (n2 > 0) { DWORD wr2 = 0; WriteFile(hf, line2, (DWORD)n2, &wr2, nullptr); }
+            }
             CloseHandle(hf);
         }
     }
@@ -1219,11 +1255,25 @@ static void STDMETHODCALLTYPE Hook_ExecuteCommandLists(ID3D12CommandQueue* self,
     int qtype = qm ? qm->type.load(std::memory_order_relaxed) : -1;
     RecordCmdListSubmits(self, n, qseq, submitQpc, num, lists);
     if ((n % 256) == 0 && lists && num > 0) {
+        static std::atomic<uint32_t> s_vtLogEvents{0};
+        uint32_t vtEvt = s_vtLogEvents.fetch_add(1, std::memory_order_relaxed);
         AcquireSRWLockShared(&g_cmdListStateLock);
         for (UINT i = 0; i < num; i++) {
             void* cl = (void*)lists[i];
-            if (cl && g_cmdListState.find(cl) == g_cmdListState.end()) {
-                g_execUntrackedCmdListSamples.fetch_add(1, std::memory_order_relaxed);
+            if (!cl) continue;
+            bool tracked = g_cmdListState.find(cl) != g_cmdListState.end();
+            if (!tracked) g_execUntrackedCmdListSamples.fetch_add(1, std::memory_order_relaxed);
+            if (vtEvt < 8 && i < 3) {
+                void** vt = nullptr;
+                char vtMod[64]={}, resetMod[64]={}, setPsoMod[64]={};
+                if (IsReadable(cl, sizeof(void*))) vt = *(void***)cl;
+                if (vt && IsReadable(vt, sizeof(void*) * 30)) {
+                    ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+                    ModNameFromPtr(vt[kCL_Reset], resetMod, sizeof(resetMod));
+                    ModNameFromPtr(vt[kCL_SetPipelineState], setPsoMod, sizeof(setPsoMod));
+                }
+                Log("exec.sample exec=%llu i=%u cl=%p tracked=%u vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s",
+                    (unsigned long long)n, (unsigned)i, cl, tracked?1u:0u, (void*)vt, vtMod, vt?vt[kCL_Reset]:nullptr, resetMod, vt?vt[kCL_SetPipelineState]:nullptr, setPsoMod);
             }
         }
         ReleaseSRWLockShared(&g_cmdListStateLock);
@@ -1287,6 +1337,16 @@ static void PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initial
     g_cmdListPatchHits.fetch_add(1, std::memory_order_relaxed);
     void** vt = *(void***)cl;
     if (!vt) return;
+    {
+        static std::atomic<uint32_t> s_clPatchLog{0};
+        uint32_t n = s_clPatchLog.fetch_add(1, std::memory_order_relaxed);
+        if (n < 5) {
+            char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
+            ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+            if (IsReadable(vt, sizeof(void*) * 30)) { ModNameFromPtr(vt[kCL_Reset], rsMod, sizeof(rsMod)); ModNameFromPtr(vt[kCL_SetPipelineState], spMod, sizeof(spMod)); }
+            Log("cmdList.patch cl=%p vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s initialPSO=%p", (void*)cl, (void*)vt, vtMod, IsReadable(vt,sizeof(void*)*30)?vt[kCL_Reset]:nullptr, rsMod, IsReadable(vt,sizeof(void*)*30)?vt[kCL_SetPipelineState]:nullptr, spMod, (void*)initialPSO);
+        }
+    }
     Patch(vt, kCL_Reset, (void*)Hook_CLReset, g_mCLReset);
     Patch(vt, kCL_SetPipelineState, (void*)Hook_CLSetPipelineState, g_mCLSetPipelineState);
     AcquireSRWLockExclusive(&g_cmdListStateLock);
@@ -1379,20 +1439,46 @@ static void PatchDeviceVtable(void** vt, int level) {
     if (level >= 1 && g_cfg.hookLibraries) Patch(vt, kDev_CreatePipelineLibrary, (void*)Hook_CreateLib, g_mCreateLib);
     if (level >= 2 && g_cfg.hookStreams) Patch(vt, kDev_CreatePipelineState, (void*)Hook_CreatePS, g_mCreatePS);
 }
-
 static void InstallDeviceHooks(IUnknown* unk) {
     ID3D12Device* dev = nullptr;
     if (FAILED(unk->QueryInterface(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return;
+    auto logIface = [&](const char* name, void* obj, int level) {
+        void** vt = *(void***)obj;
+        char vtMod[64]={}, clMod[64]={}, rmMod[64]={}, cl1Mod[64]={};
+        ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+        ModNameFromPtr(vt[kDev_CreateCommandList], clMod, sizeof(clMod));
+        ModNameFromPtr(vt[kDev_GetDeviceRemovedReason], rmMod, sizeof(rmMod));
+        void* cl1p = (level >= 4) ? vt[kDev4_CreateCommandList1] : nullptr;
+        if (cl1p) ModNameFromPtr(cl1p, cl1Mod, sizeof(cl1Mod));
+        Log("device.iface %s level=%d obj=%p vt=%p vtMod=%s CreateCommandList[%d]=%p mod=%s GetRemovedReason[%d]=%p mod=%s CreateCommandList1[%d]=%p mod=%s",
+            name, level, obj, (void*)vt, vtMod,
+            kDev_CreateCommandList, vt[kDev_CreateCommandList], clMod,
+            kDev_GetDeviceRemovedReason, vt[kDev_GetDeviceRemovedReason], rmMod,
+            kDev4_CreateCommandList1, cl1p, cl1p ? cl1Mod : "n/a");
+    };
+    logIface("ID3D12Device", dev, 0);
     PatchDeviceVtable(*(void***)dev, 0);
+    char ifaces[256] = "ID3D12Device";
     for (size_t i = 0; i < sizeof(kDeviceIIDs) / sizeof(kDeviceIIDs[0]); i++) {
         IUnknown* p = nullptr;
         if (SUCCEEDED(unk->QueryInterface(kDeviceIIDs[i], (void**)&p)) && p) {
+            char nm[32]; snprintf(nm, sizeof(nm), ",ID3D12Device%u", (unsigned)i + 1);
+            strncat_s(ifaces, nm, _TRUNCATE);
+            char iname[32]; snprintf(iname, sizeof(iname), "ID3D12Device%u", (unsigned)i + 1);
+            logIface(iname, p, (int)i + 1);
             PatchDeviceVtable(*(void***)p, (int)i + 1);
             p->Release();
         }
     }
     PatchDeviceVtable(*(void***)unk, 0);
-    Log("device hooks installed (device %p)", (void*)dev);
+    {
+        void** vt = *(void***)dev;
+        char vtMod[64]={}, clMod[64]={}; ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod)); ModNameFromPtr(vt[kDev_CreateCommandList], clMod, sizeof(clMod));
+        bool e=false; if (g_installSummarySet.compare_exchange_strong(e,true)) {
+            snprintf(g_installSummary, sizeof(g_installSummary), "ifaces=%s vt=%p vtMod=%s CreateCommandList=%p clMod=%s cl1Patched=%u", ifaces, (void*)vt, vtMod, vt[kDev_CreateCommandList], clMod, (unsigned)(g_patchCL1First.load()?1u:0u));
+        }
+    }
+    Log("device hooks installed (device %p) ifaces=[%s]", (void*)dev, ifaces);
     dev->Release();
 }
 
