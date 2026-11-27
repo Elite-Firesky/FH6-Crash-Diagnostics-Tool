@@ -192,13 +192,48 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
   - Submit correlation: `exec=133788 qseq=124884 queue=000002637153A390 qpc=688014789142 batch=45` (also 133746/133716/133687).
 - **Interpretation (cautious)**: this is the first draw-level in-flight boundary. The GPU stalled at/around `DrawIndexedInstanced` breadcrumb 456 in `ProceduralUseZPrepass`, matching the crash bucket. We still do not know which PSO/shader/root signature/resources were bound at that draw - DRED breadcrumbs do not record PSO binding state.
 
+## Repro 2026-11-27 17:53:59 local (draw-level boundary, PSO tracking missed)
+
+- **Artifacts**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12_proxy.log` (1,174,087 bytes, 17:53:59), `C:\Users\Administrator\AppData\Local\ForzaHorizon6\CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **17:53:47, 17:53:47, 17:53:58**. Application Error 1000 at **17:54:01**, fault `forzahorizon6.exe+0x493ab05`, `0xc0000005`, pid `0x1cb8`.
+- **CrashReport.xml**: same fatal signature (`REASON_INFO=0xffffffff887a0006`, `D3D_HR_ERROR=0x887a0005`, `STACK_HASH=0xe7a0669b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances`. VRAM 4,378,435,584 / 7,645,167,616 - not exhausted.
+- **Proxy capture**: `DEVICE_REMOVED reason=0x887a0006 ExecuteCommandLists=97667 lastExecSubmitQpc=701650934114`. `DRED_PF1 vaddr=0x0`. `DRED_AB1_SUMMARY nodes_examined=117 nodes_logged=64 hard_limit=256 node_limit_reached=0 budget_exhausted=1 more_nodes_may_remain=1 stop_reason=dred_line_budget_exhausted dred_log_records_omitted=78 dred_budget_remaining=0`.
+- **RLE compaction**: working (e.g. node 95 has `x41 (rle)`, `x573 (rle)` runs; boundary window around incomplete op preserved).
+- **In-flight node 95 (only in-progress node)**:
+  - `DRED_AB1[95] cmdList=000001A3CD2F64E0 cmdQueue=000001A2505664D0 count=1352 contexts=18 priority=incomplete_or_unknown`
+  - `breadcrumbs=1352 rawLast=694 rawReadable=1 clampedLast=694 incomplete=1`
+  - `last-completed idx=693 raw=694 op=DrawIndexedInstanced(4)`
+  - `next-not-completed idx=694 op=DrawIndexedInstanced(4)`
+  - Surrounding ops: 690-693 DrawIndexedInstanced, 694 `<next-not-completed>`, 695-709 DrawIndexedInstanced.
+  - Contexts: draw 694 is inside `Model Instances` scope (ctx index 54, `Presentation11::TrackPresentation11::RenderModelInstances` / `Model Instances`), before `Model Instances Opaque Dithered` at 1149 - consistent with CrashReport bucket.
+  - Submit correlation: `exec=97641 qseq=91931 queue=000001A2505664D0 qpc=701558129659 batch=46` (also 97590/97540/97492).
+  - **PSO state: `pso_state=not_tracked`** for node 95 and all other incomplete nodes.
+- **Interpretation (cautious)**: draw-level boundary is in Track rendering `Model Instances`, different pass from earlier `ProceduralUseZPrepass` captures but same crash family/signature. PSO tracking missed these cmdLists; likely cause is `CreateCommandList1` (ID3D12Device4, vtbl slot 51, SDK 10.0.26100.0) or another unhooked creation path. This is a tracking gap, not evidence about the PSO itself.
+
+## Repro 2026-11-27 18:14:23 local (ProceduralUseZPrepass, PSO still not tracked)
+
+- **Artifacts**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12_proxy.log` (975,609 bytes, 18:14:23), `C:\Users\Administrator\AppData\Local\ForzaHorizon6\CrashReport.xml`.
+- **Windows events**: nvlddmkm 153 at **18:14:15, 18:14:15, 18:14:23**. Application Error 1000 at **18:14:25**, fault `forzahorizon6.exe+0x493ab05`, `0xc0000005`, pid `0x928`.
+- **CrashReport.xml**: same fatal signature (`REASON_INFO=0xffffffff887a0006`, `D3D_HR_ERROR=0x887a0005`, `STACK_HASH=0x1fab186b`). Bucket: `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|ProceduralUseZPrepass`. VRAM 4,362,448,896 / 7,645,167,616 - not exhausted.
+- **Proxy capture**: `DEVICE_REMOVED reason=0x887a0006 ExecuteCommandLists=308135 lastExecSubmitQpc=713916516451`. `DRED_PF1 vaddr=0x0`. `DRED_AB1_SUMMARY nodes_examined=116 nodes_logged=67 hard_limit=256 node_limit_reached=0 budget_exhausted=1 more_nodes_may_remain=1 stop_reason=dred_line_budget_exhausted dred_log_records_omitted=5 dred_budget_remaining=0`.
+- **In-flight node 95 (only in-progress node)**:
+  - `DRED_AB1[95] cmdList=0000020FCCE2C5F0 cmdQueue=0000020E7B8DB290 count=1335 contexts=8 priority=incomplete_or_unknown`
+  - `breadcrumbs=1335 rawLast=299 rawReadable=1 clampedLast=299 incomplete=1`
+  - `last-completed idx=298 raw=299 op=DrawIndexedInstanced(4)`
+  - `next-not-completed idx=299 op=DrawIndexedInstanced(4)`
+  - Contexts: `index=1 BeginEvent context=ProceduralUseZPrepass` (ctx 0,1), `index=928 Opaque`, `index=944 AlphaTested`, `index=946 ProceduralUseZPrepass` - draw 299 is inside first `ProceduralUseZPrepass` scope, consistent with bucket.
+  - Submit correlation: `exec=308105 qseq=285702 queue=0000020E7B8DB290 qpc=713839966035 batch=46`.
+  - **PSO state: `pso_state=not_tracked`** for node 95 and all other incomplete nodes.
+- **Deployment check**: game dir `d3d12.dll` is same size/timestamp as rebuilt diagnostic DLL (222,720 bytes, 5:58:04 PM) - not a deployment-miss explanation. Tracking gap persists despite CreateCommandList1 hook.
+
 ## Status
 
-- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG` with nvlddmkm 153, VRAM not exhausted. Buckets implicate Track render passes (`Model Instances ATC`, `ProceduralUseZPrepass`).
-- **Confirmed**: markers-only DRED suppression was blocking draw-level visibility; disabling it via Settings2 exposed draw/dispatch breadcrumbs. 17:31:20 capture gives a draw-level boundary: node 95, `ProceduralUseZPrepass`, `next-not-completed idx=456 DrawIndexedInstanced(4)`, submitted exec 133788/qseq 124884.
-- **Not confirmed**: exact PSO/shader/resource state for draw 456, or whether the hang is this specific draw vs. a nearby GPU workload. `DRED_PF1 vaddr=0x0`.
+- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG` with nvlddmkm 153, VRAM not exhausted. Buckets implicate Track render passes (`Model Instances ATC`, `ProceduralUseZPrepass`, `Model Instances`).
+- **Confirmed**: draw-level DRED boundaries visible. 18:14:23 capture: node 95, `ProceduralUseZPrepass`, `next-not-completed idx=299 DrawIndexedInstanced(4)`, exec 308105/qseq 285702.
+- **Not confirmed**: PSO/shader/resource state at the in-flight draw. `pso_state=not_tracked` persists for all incomplete nodes even with CreateCommandList1 hook deployed. `DRED_PF1 vaddr=0x0`.
 - **Next actionable steps**:
-  1. **PSO/command-list state correlation (targeted, runtime-verified)**: to identify draw 456's PSO, we need minimal command-list instrumentation (e.g. hook `SetPipelineState` and record last PSO per command list; optionally sample draw count). Must verify vtable slots on FH6's D3D12Core runtime before enabling; keep overhead low.
-  2. **Improve budget for draw-heavy nodes**: budget exhausted at 80/116 nodes logged. Prioritization helped, but large in-flight histories consume budget. Consider compacting op logging for long draw runs (e.g. run-length encode consecutive same-op sequences) while preserving boundary window and context mapping.
-  3. **Cross-capture comparison**: both 17:13:09 and 17:31:20 hit `ProceduralUseZPrepass` in the same bucket family; 17:31:20 gives draw-level index 456. Compare pass/submit patterns across more captures before attributing to a single PSO.
-  4. **Controlled A/B workaround hunting** only after we have PSO/shader evidence or a reproducible setting correlation.
+  1. **Diagnose tracking gap**: added DEVICE_REMOVED counters (`cmdListCreate/Create1/Patch/Reset/SetPSO/cmdListTracked`) in rebuilt DLL. Next capture will show whether our command-list hooks fire at all. If counts are zero, hook install/target is wrong or uses an unhooked creation path; if nonzero, the specific in-flight cmdList may come from an unpatched path.
+  2. **If hooks not firing**: verify actual command-list creation interfaces used by FH6/D3D12Core 1.619.2.0 (e.g. Device4 CreateCommandList1 on a different vtable, or other factory path). Inspect vtable slots at runtime before adding more hooks.
+  3. **If hooks firing but cmdList missing**: log a small sample of tracked cmdList pointers and compare against DRED cmdList pointers; consider also hooking `CreateCommandAllocator`/list reuse patterns only if evidence points there.
+  4. **PSO correlation once tracked**: add bounded PSO pointer -> creation-info map so capture can report shader hashes/desc for last_pso.
+  5. **Cross-capture**: 4 captures now span `Model Instances ATC`, `ProceduralUseZPrepass`, `Model Instances`, `ProceduralUseZPrepass`. Still no single-PSO evidence; keep conclusions boundary-level only.

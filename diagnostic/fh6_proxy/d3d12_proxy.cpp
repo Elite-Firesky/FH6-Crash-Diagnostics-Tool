@@ -299,6 +299,7 @@ static const int kDev_CreateCommandList = 5;             // ID3D12Device
 static const int kDev_CreateGraphicsPipelineState = 10;  // ID3D12Device
 static const int kDev_CreateComputePipelineState = 11;   // ID3D12Device
 static const int kDev_GetDeviceRemovedReason = 37;       // ID3D12Device
+static const int kDev4_CreateCommandList1 = 51;          // ID3D12Device4
 static const int kCL_Reset = 10;                         // ID3D12GraphicsCommandList
 static const int kCL_SetPipelineState = 25;              // ID3D12GraphicsCommandList
 static const int kDev_CreatePipelineLibrary = 44;        // ID3D12Device1
@@ -326,11 +327,16 @@ static const GUID kIID_PipelineLibrary  = {0xc64226a8,0x9201,0x46af,{0xb4,0xcc,0
 static const GUID kIID_PipelineLibrary1 = {0x80eabf42,0x2568,0x4e5e,{0xbd,0x82,0xc3,0x7f,0x86,0x96,0x1d,0xc3}};
 
 static OrigMap g_mCreateGPS, g_mCreateCPS, g_mCreatePS, g_mCreateLib, g_mLoadGPS, g_mLoadCPS, g_mLoadPipeline;
-static OrigMap g_mCreateCommandList, g_mCLReset, g_mCLSetPipelineState;
+static OrigMap g_mCreateCommandList, g_mCreateCommandList1, g_mCLReset, g_mCLSetPipelineState;
 
 struct CmdListState { void* lastPSO = nullptr; uint64_t setCount = 0; uint64_t resetCount = 0; };
 static std::unordered_map<void*, CmdListState> g_cmdListState;
 static SRWLOCK g_cmdListStateLock = SRWLOCK_INIT;
+static std::atomic<uint64_t> g_cmdListCreateHits{0};
+static std::atomic<uint64_t> g_cmdListCreate1Hits{0};
+static std::atomic<uint64_t> g_cmdListPatchHits{0};
+static std::atomic<uint64_t> g_cmdListResetHits{0};
+static std::atomic<uint64_t> g_cmdListSetPsoHits{0};
 static OrigMap g_mCreateQueue, g_mGetRemovedReason, g_mExecuteCommandLists, g_mSignal, g_mWait;
 
 static std::atomic<uint64_t> g_execCount{0};
@@ -844,11 +850,21 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
     bool expected = false;
     if (!g_removalCaptured.compare_exchange_strong(expected, true)) return;
 
-    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu",
+    size_t cmdListTracked = 0;
+    AcquireSRWLockShared(&g_cmdListStateLock);
+    cmdListTracked = g_cmdListState.size();
+    ReleaseSRWLockShared(&g_cmdListStateLock);
+    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu",
         (unsigned long)reason,
         (unsigned long long)g_execCount.load(std::memory_order_relaxed),
         (unsigned long long)g_lastExecSubmitQpc.load(std::memory_order_relaxed),
-        (unsigned long long)QpcNow());
+        (unsigned long long)QpcNow(),
+        (unsigned long long)g_cmdListCreateHits.load(std::memory_order_relaxed),
+        (unsigned long long)g_cmdListCreate1Hits.load(std::memory_order_relaxed),
+        (unsigned long long)g_cmdListPatchHits.load(std::memory_order_relaxed),
+        (unsigned long long)g_cmdListResetHits.load(std::memory_order_relaxed),
+        (unsigned long long)g_cmdListSetPsoHits.load(std::memory_order_relaxed),
+        (unsigned long long)cmdListTracked);
 
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1), (void**)&dred1)) && dred1) {
@@ -1083,6 +1099,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CLReset(ID3D12GraphicsCommandList* self, I
         CmdListState& st = g_cmdListState[(void*)self];
         st.lastPSO = (void*)pso;
         st.resetCount++;
+        g_cmdListResetHits.fetch_add(1, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_cmdListStateLock);
     }
     return o(self, alloc, pso);
@@ -1097,6 +1114,7 @@ static void STDMETHODCALLTYPE Hook_CLSetPipelineState(ID3D12GraphicsCommandList*
         CmdListState& st = g_cmdListState[(void*)self];
         st.lastPSO = (void*)pso;
         st.setCount++;
+        g_cmdListSetPsoHits.fetch_add(1, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_cmdListStateLock);
     }
     o(self, pso);
@@ -1169,6 +1187,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Wait(ID3D12CommandQueue* self, ID3D12Fence
 using PFN_CreateCommandQueue = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
 static void PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initialPSO) {
     if (!cl) return;
+    g_cmdListPatchHits.fetch_add(1, std::memory_order_relaxed);
     void** vt = *(void***)cl;
     if (!vt) return;
     Patch(vt, kCL_Reset, (void*)Hook_CLReset, g_mCLReset);
@@ -1186,6 +1205,18 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList(ID3D12Device* self, UINT
     HRESULT hr = o(self, nodeMask, type, alloc, initialState, riid, ppCommandList);
     if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
         PatchCommandList((ID3D12CommandList*)*ppCommandList, initialState);
+    }
+    return hr;
+}
+using PFN_CreateCommandList1 = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_FLAGS, REFIID, void**);
+static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList1(ID3D12Device* self, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS flags, REFIID riid, void** ppCommandList) {
+    PFN_CreateCommandList1 o = (PFN_CreateCommandList1)g_mCreateCommandList1.Find(self);
+    if (!o) return E_FAIL;
+    HRESULT hr = o(self, nodeMask, type, flags, riid, ppCommandList);
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+        // CreateCommandList1 creates a closed list with no initial PSO; Reset will set it.
+        g_cmdListCreate1Hits.fetch_add(1, std::memory_order_relaxed);
+        PatchCommandList((ID3D12CommandList*)*ppCommandList, nullptr);
     }
     return hr;
 }
@@ -1238,6 +1269,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateLib(ID3D12Device* self, const void* 
 static void PatchDeviceVtable(void** vt, int level) {
     Patch(vt, kDev_CreateCommandQueue, (void*)Hook_CreateCommandQueue, g_mCreateQueue);
     Patch(vt, kDev_CreateCommandList, (void*)Hook_CreateCommandList, g_mCreateCommandList);
+    if (level >= 4) Patch(vt, kDev4_CreateCommandList1, (void*)Hook_CreateCommandList1, g_mCreateCommandList1);
     Patch(vt, kDev_CreateGraphicsPipelineState, (void*)Hook_CreateGPS, g_mCreateGPS);
     Patch(vt, kDev_CreateComputePipelineState, (void*)Hook_CreateCPS, g_mCreateCPS);
     Patch(vt, kDev_GetDeviceRemovedReason, (void*)Hook_GetDeviceRemovedReason, g_mGetRemovedReason);
@@ -1252,7 +1284,7 @@ static void InstallDeviceHooks(IUnknown* unk) {
     for (size_t i = 0; i < sizeof(kDeviceIIDs) / sizeof(kDeviceIIDs[0]); i++) {
         IUnknown* p = nullptr;
         if (SUCCEEDED(unk->QueryInterface(kDeviceIIDs[i], (void**)&p)) && p) {
-            PatchDeviceVtable(*(void***)p, i == 0 ? 1 : 2);
+            PatchDeviceVtable(*(void***)p, (int)i + 1);
             p->Release();
         }
     }
