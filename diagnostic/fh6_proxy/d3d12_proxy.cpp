@@ -27,7 +27,7 @@ static wchar_t g_logPath[MAX_PATH];
 static wchar_t g_dumpDir[MAX_PATH];
 static SRWLOCK g_logLock = SRWLOCK_INIT;
 static constexpr size_t kRingLines = 8192; // fixed-size ring; DRED capture also has its own output budget
-static constexpr size_t kRingLineLen = 384;
+static constexpr size_t kRingLineLen = 1024;
 static char g_ring[kRingLines][kRingLineLen];
 static uint32_t g_ringHead = 0;
 static uint32_t g_ringCount = 0;
@@ -55,7 +55,7 @@ static uint64_t QpcFreq() {
 }
 
 static void Log(const char* fmt, ...) {
-    char msg[512];
+    char msg[960];
     va_list a;
     va_start(a, fmt);
     vsnprintf(msg, sizeof msg, fmt, a);

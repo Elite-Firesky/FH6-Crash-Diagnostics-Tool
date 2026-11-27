@@ -412,13 +412,25 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - **Deployed**: FH6 game dir **9:45:44 PM 2026-11-27**.
 - **Changed files**: `diagnostic/fh6_proxy/d3d12_proxy.cpp`, `diagnostic/fh6_proxy/d3d12.dll`, `diagnostic/INVESTIGATION.md`.
 
-### Runtime validation - PENDING next crash
+### 21:52:32 runtime validation (CONFIRMED)
 
-1. Selected submit PSO pointer resolves to metadata (`submit_pso_lookup=hit`) - **PENDING**.
-2. PSO map counters explain any remaining miss - **PENDING**.
-3. Metadata corresponds to correct PSO creation event (pointer+createQpc sanity) - **PENDING**.
-4. DRED-to-submit correlation remains intact - **PENDING**.
-5. No material instrumentation regression - **PENDING**.
+- Crash: nvlddmkm 153 21:52:24/24/32, App Error 21:52:35. `0x887A0006/0x887A0005`, `STACK_HASH 0xe7a0669b`, bucket `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances`, VRAM 3.57/7.65 GB.
+- **Counters**: `cmdListCreate=149 cmdListCreate1=0 cmdListPatch=104 cmdListReset=201740 cmdListSetPSO=4272218 cmdListTracked=104 execUntrackedSamples=11 cl1Patched=1 qiCalls=230385 qiNewIids=22 psoMap=23172 psoStoreAttempts=23202 psoStoreSuccess=23172 psoStoreUpdate=30 psoStoreEmpty=0 psoMapFullEvict=0 psoLookupHits=47 psoLookupMisses=0`
+- **DRED node 56 (draw-boundary, key node)**: `cmdList=000001D9530FC7E0` queue `000001D93FF12360`, `breadcrumbs=686 rawLast=203 incomplete=1`, last-completed `DrawIndexedInstanced(4)` idx 202? (rawLast=203 => last-completed 202, next-not-completed idx 203), next-not-completed `DrawIndexedInstanced(4)` idx 203.
+  - `submit_correlation=found matches=4 selected=0 rule=most_recent_in_ring`
+  - **selected match[0]**: `exec=49492 qseq=47122 queue=000001D93FF12360 qpc=844731449245 batch=24 tracked=1 submit_pso=000001DAA278F150 submit_set=47312 submit_reset=2071 submit_lastSetPsoQpc=844731399742 submit_lastResetQpc=844730945980 submit_type=0`
+  - `submit_pso_lookup=hit submit_pso_info=PSO[CreateGraphicsPipelineState] topo=TRIANGLE rtv=8[26,24,30,42,29,28,42,42] dsv=20 samp=1,0 node=0 flags=0x0 VS=83d8633a3f7d2070c722e4abaf3b9cf7:18024 PS=608307d0dc7ffeb89e9389ab30fdba09:11748    pso=000001DAA278F150 createQpc=843355892470`
+  - Live: `live_last_pso=0000000000000000 ... live_lastResetQpc=844731461932 live_lastSetPsoQpc=844731399742` - post-submit Reset reuse, snapshot preserved. **CONFIRMED**.
+- **No submit_pso_lookup=miss** in capture. `psoMapFullEvict=0`, `psoLookupMisses=0`. Map capacity/retention gap addressed for this session.
+- **Caveat**: DRED boundary/correlation identifies the PSO bound at the incomplete draw boundary; it is **not proof of root cause**. Same PSO appeared in matches 1,2 as well.
+
+### Runtime validation status
+
+1. Selected submit PSO pointer resolves to metadata (`submit_pso_lookup=hit`) - **CONFIRMED** (node 56).
+2. PSO map counters explain any remaining miss - **CONFIRMED** (no misses/evictions this capture).
+3. Metadata corresponds to correct PSO creation event (pointer+createQpc sanity) - **CONFIRMED** (pso pointer matches, createQpc present; no reuse anomaly observed).
+4. DRED-to-submit correlation remains intact - **CONFIRMED**.
+5. No material instrumentation regression - **INCONCLUSIVE** (same DEVICE_HUNG signature; instrumentation overhead bounded).
 
 ## Status
 
@@ -426,12 +438,13 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - **Confirmed**: slot-5 bug invalidated old public-path negative. Slot 12 corrected.
 - **Confirmed (Outcome A, 20:54:06)**: public CreateCommandList returns real D3D12Core DIRECT GCL/GCL7 cmdLists with same vtable as DRED (`...0210`).
 - **Confirmed (21:15:57)**: Reset/SetPSO hooks fire; tracked pointers correlate to ExecuteCommandLists/DRED. Live last_pso stale due post-submit Reset reuse.
-- **Confirmed (21:36:31, Phase 3)**: submit-time PSO snapshot survived post-submit Reset. DRED draw-boundary node 60 selected submit_pso `0000023646871440` (`exec=294506`, `DrawIndexedInstanced(4)` idx 230). Metadata missing from map.
-- **Deployed (Phase 4A, pending validation)**: PSO map instrumentation + bounded retention + stream/load PSO metadata capture fixes.
+- **Confirmed (21:36:31, Phase 3)**: submit-time PSO snapshot survived post-submit Reset. DRED draw-boundary node 60 selected submit_pso `0000023646871440`; metadata missing from map.
+- **Confirmed (21:52:32, Phase 4A)**: selected submit PSO resolved (`submit_pso_lookup=hit`). Node 56 `DrawIndexedInstanced(4)` idx 203 -> `PSO[CreateGraphicsPipelineState] topo=TRIANGLE rtv=8[26,24,30,42,29,28,42,42] dsv=20 samp=1,0 node=0 flags=0x0 VS=83d8633a3f7d2070c722e4abaf3b9cf7:18024 PS=608307d0dc7ffeb89e9389ab30fdba09:11748 pso=000001DAA278F150 createQpc=843355892470`. `psoMapFullEvict=0 psoLookupMisses=0`.
+- **Instrumentation note**: Log ring/msg buffers increased to 1024/960 after 21:52:32 to avoid DEVICE_REMOVED line truncation (deployed 9:55:15 PM).
 
 ## Remaining unknowns
 
-- Runtime cause of 21:36:31 selected PSO metadata miss - counters will clarify on next crash.
-- PSO->shader/resource correlation for DRED draw-boundary PSO once metadata resolves.
-- PSO pointer reuse/lifetime false-association risk.
+- Whether this PSO/shader pair is causative or merely the boundary workload - **UNKNOWN**. Need recurrence correlation across crashes and/or resource/state context.
+- Root signature, descriptor bindings, resource states, UAV/SRV hazards, or other GPU state at draw - **NOT CAPTURED**.
+- PSO pointer reuse/lifetime false-association risk - **LOW but unresolved** (createQpc present).
 - Root cause of DEVICE_HUNG.
