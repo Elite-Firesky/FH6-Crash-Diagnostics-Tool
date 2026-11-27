@@ -295,8 +295,11 @@ static bool Patch(void** vt, int idx, void* hook, OrigMap& m) {
 // ---- Vtable slots / IIDs ----
 // Verified against Windows SDK 10.0.26100.0 um\d3d12.h DECLSPEC_XFGVIRT vtbl order.
 // ID3D12Device inherits ID3D12Object (not ID3D12DeviceChild), so slot 7 is GetNodeCount.
+// ID3D12Device vtable (SDK 10.0.26100.0 d3d12.h, MSVC ABI): 0-2 IUnknown, 3-6 ID3D12Object,
+// 7 GetNodeCount, 8 CreateCommandQueue, 9 CreateCommandAllocator, 10 CreateGraphicsPipelineState,
+// 11 CreateComputePipelineState, 12 CreateCommandList, ... 37 GetDeviceRemovedReason, ... 43 GetAdapterLuid.
 static const int kDev_CreateCommandQueue = 8;            // ID3D12Device
-static const int kDev_CreateCommandList = 5;             // ID3D12Device
+static const int kDev_CreateCommandList = 12;            // ID3D12Device (corrected from 5; slot 5 is SetPrivateDataInterface)
 static const int kDev_CreateGraphicsPipelineState = 10;  // ID3D12Device
 static const int kDev_CreateComputePipelineState = 11;   // ID3D12Device
 static const int kDev_GetDeviceRemovedReason = 37;       // ID3D12Device
@@ -341,6 +344,28 @@ static std::atomic<uint64_t> g_cmdListResetHits{0};
 static std::atomic<uint64_t> g_cmdListSetPsoHits{0};
 static std::atomic<bool> g_cmdListCreateFirst{false};
 static std::atomic<bool> g_cmdListCreate1First{false};
+struct FirstTrackedCmdListRecord {
+    std::atomic<bool> ready{false};
+    char source[32]{};
+    char riid[64]{};
+    uint32_t nodeMask = 0;
+    int commandListType = -1;
+    uint32_t flags = 0;
+    bool flagsAvailable = false;
+    void* cmdList = nullptr;
+    void* vt = nullptr;
+    char vtMod[64]{};
+    void* resetFn = nullptr;
+    char resetMod[64]{};
+    void* setPsoFn = nullptr;
+    char setPsoMod[64]{};
+    void* initialPSO = nullptr;
+    bool initialPsoAvailable = false;
+    bool vtReadable = false;
+    bool patchedObject = false;
+};
+static FirstTrackedCmdListRecord g_firstTrackedCmdList;
+static std::atomic<bool> g_firstCreateRecorded{false};
 static std::atomic<bool> g_cmdListResetFirst{false};
 static std::atomic<bool> g_cmdListSetPsoFirst{false};
 static std::atomic<uint64_t> g_execUntrackedCmdListSamples{0};
@@ -718,6 +743,10 @@ static void LogCmdListSubmitCorrelation(DredBudget& budget, UINT nodeIdx, void* 
 }
 static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) {
     if (!cmdList) return;
+    const FirstTrackedCmdListRecord& fr = g_firstTrackedCmdList;
+    if (fr.ready.load(std::memory_order_acquire) && fr.cmdList == cmdList) {
+        DredLogf(budget, "DRED_AB1[%u] cmdList=%p first_tracked_cmdlist_correlation=match source=%s riid=%s", nodeIdx, cmdList, fr.source[0]?fr.source:"unavailable", fr.riid[0]?fr.riid:"unavailable");
+    }
     void** vt = nullptr; char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
     if (IsReadable(cmdList, sizeof(void*))) vt = *(void***)cmdList;
     if (vt && IsReadable(vt, sizeof(void*) * 30)) {
@@ -976,6 +1005,50 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         Log("qi.seen_device_iids count=%llu", (unsigned long long)devDetails.size());
         for (size_t di = 0; di < devDetails.size(); di++) {
             Log("qi.device_iid[%llu]=%s", (unsigned long long)di, devDetails[di].c_str());
+        }
+    }
+    // Durability-only: first successful create hook record (recorded once at hook time, emitted on capture). No cmdlist patching.
+    {
+        const FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
+        if (r.ready.load(std::memory_order_acquire)) {
+            Log("first_tracked_cmdlist source=%s riid=%s type=%d nodeMask=%u flags=0x%x flagsAvailable=%u cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s initialPSO=%p initialPSOAvailable=%u vtReadable=%u patchedObject=%u",
+                r.source[0] ? r.source : "unavailable",
+                r.riid[0] ? r.riid : "unavailable",
+                r.commandListType,
+                (unsigned)r.nodeMask,
+                (unsigned)r.flags,
+                r.flagsAvailable ? 1u : 0u,
+                r.cmdList,
+                r.vt,
+                r.vtMod[0] ? r.vtMod : "unavailable",
+                r.resetFn,
+                r.resetMod[0] ? r.resetMod : "unavailable",
+                r.setPsoFn,
+                r.setPsoMod[0] ? r.setPsoMod : "unavailable",
+                r.initialPSO,
+                r.initialPsoAvailable ? 1u : 0u,
+                r.vtReadable ? 1u : 0u,
+                r.patchedObject ? 1u : 0u);
+        } else {
+            Log("first_tracked_cmdlist unavailable (no successful create hook record)");
+        }
+        // Correlate first-hit create record with ExecuteCommandLists submit ring (observation-only).
+        if (r.ready.load(std::memory_order_acquire) && r.cmdList) {
+            uint32_t matches = 0;
+            AcquireSRWLockShared(&g_submitRingLock);
+            uint32_t count = g_submitRingCount;
+            uint32_t head = g_submitRingHead;
+            for (uint32_t si = 0; si < count && matches < 8; si++) {
+                uint32_t idx = (head + kSubmitRingSize - count + si) % kSubmitRingSize;
+                const CmdListSubmit& s = g_submitRing[idx];
+                if (s.cmdList == r.cmdList) {
+                    Log("first_tracked_cmdlist.submit_match[%u] exec=%llu qseq=%llu queue=%p batch=%u qpc=%llu",
+                        matches, (unsigned long long)s.execNum, (unsigned long long)s.qseq, s.queue, (unsigned)s.batchSize, (unsigned long long)s.qpc);
+                    matches++;
+                }
+            }
+            ReleaseSRWLockShared(&g_submitRingLock);
+            if (matches == 0) Log("first_tracked_cmdlist.submit_match none (scanned=%u)", (unsigned)count);
         }
     }
     // Observation-only: QI known device interfaces at capture time and log CL/CL1 slot owners.
@@ -1298,6 +1371,57 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
                     if (n6 > 0) { DWORD wr6 = 0; WriteFile(hf, line6, (DWORD)n6, &wr6, nullptr); }
                 }
             }
+            {
+                const FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
+                char line7[1536];
+                int n7;
+                if (r.ready.load(std::memory_order_acquire)) {
+                    n7 = snprintf(line7, sizeof(line7),
+                        "  first_tracked_cmdlist source=%s riid=%s type=%d nodeMask=%u flags=0x%x flagsAvailable=%u cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s initialPSO=%p initialPSOAvailable=%u vtReadable=%u patchedObject=%u\r\n",
+                        r.source[0] ? r.source : "unavailable",
+                        r.riid[0] ? r.riid : "unavailable",
+                        r.commandListType,
+                        (unsigned)r.nodeMask,
+                        (unsigned)r.flags,
+                        r.flagsAvailable ? 1u : 0u,
+                        r.cmdList,
+                        r.vt,
+                        r.vtMod[0] ? r.vtMod : "unavailable",
+                        r.resetFn,
+                        r.resetMod[0] ? r.resetMod : "unavailable",
+                        r.setPsoFn,
+                        r.setPsoMod[0] ? r.setPsoMod : "unavailable",
+                        r.initialPSO,
+                        r.initialPsoAvailable ? 1u : 0u,
+                        r.vtReadable ? 1u : 0u,
+                        r.patchedObject ? 1u : 0u);
+                } else {
+                    n7 = snprintf(line7, sizeof(line7), "  first_tracked_cmdlist unavailable (no successful create hook record)\r\n");
+                }
+                if (n7 > 0) { DWORD wr7 = 0; WriteFile(hf, line7, (DWORD)n7, &wr7, nullptr); }
+                if (r.ready.load(std::memory_order_acquire) && r.cmdList) {
+                    uint32_t matches = 0;
+                    AcquireSRWLockShared(&g_submitRingLock);
+                    uint32_t count = g_submitRingCount;
+                    uint32_t head = g_submitRingHead;
+                    for (uint32_t si = 0; si < count && matches < 8; si++) {
+                        uint32_t idx = (head + kSubmitRingSize - count + si) % kSubmitRingSize;
+                        const CmdListSubmit& s = g_submitRing[idx];
+                        if (s.cmdList == r.cmdList) {
+                            char line8[512];
+                            int n8 = snprintf(line8, sizeof(line8), "  first_tracked_cmdlist.submit_match[%u] exec=%llu qseq=%llu queue=%p batch=%u qpc=%llu\r\n",
+                                matches, (unsigned long long)s.execNum, (unsigned long long)s.qseq, s.queue, (unsigned)s.batchSize, (unsigned long long)s.qpc);
+                            if (n8 > 0) { DWORD wr8 = 0; WriteFile(hf, line8, (DWORD)n8, &wr8, nullptr); }
+                            matches++;
+                        }
+                    }
+                    ReleaseSRWLockShared(&g_submitRingLock);
+                    if (matches == 0) {
+                        char line8[256]; int n8 = snprintf(line8, sizeof(line8), "  first_tracked_cmdlist.submit_match none (scanned=%u)\r\n", (unsigned)count);
+                        if (n8 > 0) { DWORD wr8 = 0; WriteFile(hf, line8, (DWORD)n8, &wr8, nullptr); }
+                    }
+                }
+            }
             CloseHandle(hf);
         }
     }
@@ -1428,19 +1552,53 @@ static HRESULT STDMETHODCALLTYPE Hook_Wait(ID3D12CommandQueue* self, ID3D12Fence
 
 using PFN_CreateCommandQueue = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
 static HRESULT STDMETHODCALLTYPE Hook_QI(IUnknown* self, REFIID riid, void** ppv);
-static void PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initialPSO) {
+static void PatchCommandList(ID3D12CommandList* cl, ID3D12PipelineState* initialPSO, const char* source) {
     if (!cl) return;
     g_cmdListPatchHits.fetch_add(1, std::memory_order_relaxed);
     void** vt = *(void***)cl;
     if (!vt) return;
+    char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
+    void* resetFn = nullptr;
+    void* setPsoFn = nullptr;
+    bool vtReadable = IsReadable(vt, sizeof(void*) * 30);
+    ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+    if (vtReadable) {
+        resetFn = vt[kCL_Reset];
+        setPsoFn = vt[kCL_SetPipelineState];
+        ModNameFromPtr(resetFn, rsMod, sizeof(rsMod));
+        ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
+    } else {
+        snprintf(vtMod, sizeof(vtMod), "unreadable");
+        snprintf(rsMod, sizeof(rsMod), "unavailable");
+        snprintf(spMod, sizeof(spMod), "unavailable");
+    }
     {
         static std::atomic<uint32_t> s_clPatchLog{0};
         uint32_t n = s_clPatchLog.fetch_add(1, std::memory_order_relaxed);
         if (n < 5) {
-            char vtMod[64]={}, rsMod[64]={}, spMod[64]={};
-            ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
-            if (IsReadable(vt, sizeof(void*) * 30)) { ModNameFromPtr(vt[kCL_Reset], rsMod, sizeof(rsMod)); ModNameFromPtr(vt[kCL_SetPipelineState], spMod, sizeof(spMod)); }
-            Log("cmdList.patch cl=%p vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s initialPSO=%p", (void*)cl, (void*)vt, vtMod, IsReadable(vt,sizeof(void*)*30)?vt[kCL_Reset]:nullptr, rsMod, IsReadable(vt,sizeof(void*)*30)?vt[kCL_SetPipelineState]:nullptr, spMod, (void*)initialPSO);
+            Log("cmdList.patch cl=%p vt=%p vtMod=%s Reset=%p mod=%s SetPSO=%p mod=%s initialPSO=%p",
+                (void*)cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod, (void*)initialPSO);
+        }
+    }
+    // Durability-only: record first successful tracked create/patch event once. No hook behavior change.
+    if (!g_firstTrackedCmdList.ready.load(std::memory_order_acquire)) {
+        bool expected = false;
+        // Use createFirst as a simple one-shot guard for the durable record.
+        static std::atomic<bool> s_firstTrackedRecorded{false};
+        if (s_firstTrackedRecorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
+            snprintf(r.source, sizeof(r.source), "%s", source ? source : "unknown");
+            r.cmdList = (void*)cl;
+            r.vt = (void*)vt;
+            snprintf(r.vtMod, sizeof(r.vtMod), "%s", vtMod[0] ? vtMod : "unavailable");
+            r.resetFn = resetFn;
+            snprintf(r.resetMod, sizeof(r.resetMod), "%s", rsMod[0] ? rsMod : "unavailable");
+            r.setPsoFn = setPsoFn;
+            snprintf(r.setPsoMod, sizeof(r.setPsoMod), "%s", spMod[0] ? spMod : "unavailable");
+            r.initialPSO = (void*)initialPSO;
+            r.initialPsoAvailable = true; // pointer observed at patch time (may be null for CreateCommandList1/closed list)
+            r.vtReadable = vtReadable;
+            r.ready.store(true, std::memory_order_release);
         }
     }
     Patch(vt, 0, (void*)Hook_QI, g_mQI); // observation only
@@ -1459,8 +1617,36 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList(ID3D12Device* self, UINT
     HRESULT hr = o(self, nodeMask, type, alloc, initialState, riid, ppCommandList);
     if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
         g_cmdListCreateHits.fetch_add(1, std::memory_order_relaxed);
-        { bool e=false; if (g_cmdListCreateFirst.compare_exchange_strong(e,true)) Log("cmdList: first CreateCommandList hit cmdList=%p initialPSO=%p", *ppCommandList, (void*)initialState); }
-        PatchCommandList((ID3D12CommandList*)*ppCommandList, initialState);
+        void* cl = *ppCommandList;
+        void** vt = *(void***)cl;
+        char riidStr[64] = "unavailable"; GuidToStr(riid, riidStr, sizeof(riidStr));
+        char vtMod[64] = "unavailable"; ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+        void* resetFn = nullptr; void* setPsoFn = nullptr; char rsMod[64] = "unavailable"; char spMod[64] = "unavailable"; bool vtReadable = false;
+        if (vt && IsReadable(vt, sizeof(void*) * 30)) {
+            vtReadable = true;
+            resetFn = vt[kCL_Reset]; setPsoFn = vt[kCL_SetPipelineState];
+            ModNameFromPtr(resetFn, rsMod, sizeof(rsMod)); ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
+        }
+        Log("cmdList.create source=CreateCommandList riid=%s type=%d nodeMask=%u initialPSO=%p cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s",
+            riidStr, (int)type, (unsigned)nodeMask, (void*)initialState, cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod);
+        // Durability-only first-hit record. Do NOT patch returned cmdlist until interface/layout validated.
+        bool expected = false;
+        if (g_firstCreateRecorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
+            snprintf(r.source, sizeof(r.source), "CreateCommandList");
+            snprintf(r.riid, sizeof(r.riid), "%s", riidStr);
+            r.nodeMask = (uint32_t)nodeMask;
+            r.commandListType = (int)type;
+            r.flags = 0; r.flagsAvailable = false;
+            r.cmdList = cl; r.vt = (void*)vt;
+            snprintf(r.vtMod, sizeof(r.vtMod), "%s", vtMod);
+            r.resetFn = resetFn; snprintf(r.resetMod, sizeof(r.resetMod), "%s", rsMod);
+            r.setPsoFn = setPsoFn; snprintf(r.setPsoMod, sizeof(r.setPsoMod), "%s", spMod);
+            r.initialPSO = (void*)initialState; r.initialPsoAvailable = true;
+            r.vtReadable = vtReadable; r.patchedObject = false;
+            r.ready.store(true, std::memory_order_release);
+        }
+        g_cmdListCreateFirst.store(true, std::memory_order_relaxed);
     }
     return hr;
 }
@@ -1470,10 +1656,37 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList1(ID3D12Device* self, UIN
     if (!o) return E_FAIL;
     HRESULT hr = o(self, nodeMask, type, flags, riid, ppCommandList);
     if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
-        // CreateCommandList1 creates a closed list with no initial PSO; Reset will set it.
         g_cmdListCreate1Hits.fetch_add(1, std::memory_order_relaxed);
-        { bool e=false; if (g_cmdListCreate1First.compare_exchange_strong(e,true)) Log("cmdList: first CreateCommandList1 hit cmdList=%p", *ppCommandList); }
-        PatchCommandList((ID3D12CommandList*)*ppCommandList, nullptr);
+        void* cl = *ppCommandList;
+        void** vt = *(void***)cl;
+        char riidStr[64] = "unavailable"; GuidToStr(riid, riidStr, sizeof(riidStr));
+        char vtMod[64] = "unavailable"; ModNameFromPtr((void*)vt, vtMod, sizeof(vtMod));
+        void* resetFn = nullptr; void* setPsoFn = nullptr; char rsMod[64] = "unavailable"; char spMod[64] = "unavailable"; bool vtReadable = false;
+        if (vt && IsReadable(vt, sizeof(void*) * 30)) {
+            vtReadable = true;
+            resetFn = vt[kCL_Reset]; setPsoFn = vt[kCL_SetPipelineState];
+            ModNameFromPtr(resetFn, rsMod, sizeof(rsMod)); ModNameFromPtr(setPsoFn, spMod, sizeof(spMod));
+        }
+        Log("cmdList.create source=CreateCommandList1 riid=%s type=%d nodeMask=%u flags=0x%x cmdList=%p vt=%p vtMod=%s Reset=%p ResetMod=%s SetPSO=%p SetPSOMod=%s",
+            riidStr, (int)type, (unsigned)nodeMask, (unsigned)flags, cl, (void*)vt, vtMod, resetFn, rsMod, setPsoFn, spMod);
+        // Durability-only first-hit record. Do NOT patch returned cmdlist until interface/layout validated.
+        bool expected = false;
+        if (g_firstCreateRecorded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            FirstTrackedCmdListRecord& r = g_firstTrackedCmdList;
+            snprintf(r.source, sizeof(r.source), "CreateCommandList1");
+            snprintf(r.riid, sizeof(r.riid), "%s", riidStr);
+            r.nodeMask = (uint32_t)nodeMask;
+            r.commandListType = (int)type;
+            r.flags = (uint32_t)flags; r.flagsAvailable = true;
+            r.cmdList = cl; r.vt = (void*)vt;
+            snprintf(r.vtMod, sizeof(r.vtMod), "%s", vtMod);
+            r.resetFn = resetFn; snprintf(r.resetMod, sizeof(r.resetMod), "%s", rsMod);
+            r.setPsoFn = setPsoFn; snprintf(r.setPsoMod, sizeof(r.setPsoMod), "%s", spMod);
+            r.initialPSO = nullptr; r.initialPsoAvailable = false;
+            r.vtReadable = vtReadable; r.patchedObject = false;
+            r.ready.store(true, std::memory_order_release);
+        }
+        g_cmdListCreate1First.store(true, std::memory_order_relaxed);
     }
     return hr;
 }

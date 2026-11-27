@@ -275,16 +275,60 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - Capture-time observation-only `QueryInterface` probe for Device6/8/10/11/12/13/14 logs vtable/module/CL slot owners; no patching.
 - **No new creation hooks. No vtable patching added. DRED/breadcrumb capture unchanged.**
 
+## Current experiment (2026-11-27, slot-correction checkpoint)
+
+**Question:** Do FH6’s real D3D12Core command lists (observed in ExecuteCommandLists/DRED) originate through public `ID3D12Device::CreateCommandList` / `ID3D12Device4::CreateCommandList1` vtable slots?
+
+### SDK vtable audit (Windows SDK 10.0.26100.0, `um/d3d12.h`, MSVC ABI)
+
+- `ID3D12Device : public ID3D12Object`. Base: 0-2 IUnknown, 3-6 ID3D12Object (`GetPrivateData`, `SetPrivateData`, `SetPrivateDataInterface`, `SetName`).
+- ID3D12Device methods (0-based vtable slots): `7 GetNodeCount, 8 CreateCommandQueue, 9 CreateCommandAllocator, 10 CreateGraphicsPipelineState, 11 CreateComputePipelineState, 12 CreateCommandList, 13 CheckFeatureSupport, 14 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize, 16 CreateRootSignature, 17 CreateConstantBufferView, 18 CreateShaderResourceView, 19 CreateUnorderedAccessView, 20 CreateRenderTargetView, 21 CreateDepthStencilView, 22 CreateSampler, 23 CopyDescriptors, 24 CopyDescriptorsSimple, 25 GetResourceAllocationInfo, 26 GetCustomHeapProperties, 27 CreateCommittedResource, 28 CreateHeap, 29 CreatePlacedResource, 30 CreateReservedResource, 31 CreateSharedHandle, 32 OpenSharedHandle, 33 OpenSharedHandleByName, 34 MakeResident, 35 Evict, 36 CreateFence, 37 GetDeviceRemovedReason, 38 GetCopyableFootprints, 39 CreateQueryHeap, 40 SetStablePowerState, 41 CreateCommandSignature, 42 GetResourceTiling, 43 GetAdapterLuid`.
+- `ID3D12Device1` (+3): `44 CreatePipelineLibrary, 45 SetEventOnMultipleFenceCompletion, 46 SetResidencyPriority`.
+- `ID3D12Device2` (+1): `47 CreatePipelineState`.
+- `ID3D12Device3` (+3): `48 OpenExistingHeapFromAddress, 49 OpenExistingHeapFromFileMapping, 50 EnqueueMakeResident`.
+- `ID3D12Device4` (+6, MSVC #if branch): `51 CreateCommandList1, 52 CreateProtectedResourceSession, 53 CreateCommittedResource1, 54 CreateHeap1, 55 CreateReservedResource1, 56 GetResourceAllocationInfo1`.
+
+**Verified anchors:** `CreateCommandQueue=8`, `CreateCommandList=12`, `GetDeviceRemovedReason=37`, `CreateCommandList1=51`. Prior code used `CreateCommandList=5` (**wrong**; slot 5 is `SetPrivateDataInterface`) - this invalidates prior "public CreateCommandList path ruled out" conclusions.
+
+### Exact changes (this build)
+
+- `d3d12_proxy.cpp`: corrected `kDev_CreateCommandList` from `5` to `12` (SDK 10.0.26100.0). Kept `kDev_CreateCommandList1=51` (verified). No slot-5 CreateCommandList patching.
+- `Hook_CreateCommandList` / `Hook_CreateCommandList1`: on success, durably record first-hit creation info: `source, riid, type, nodeMask, flags/flagsAvailable, cmdList, vt, vtMod, Reset/ResetMod, SetPSO/SetPSOMod (observation-only read), initialPSO/initialPSOAvailable, vtReadable, patchedObject=0`. No command-list vtable patching. No cmdList state tracking patch.
+- Capture/crash summary: emit `first_tracked_cmdlist ...` with new fields; correlate first-hit cmdList pointer against ExecuteCommandLists submit ring (`first_tracked_cmdlist.submit_match...` or `none`); DRED logs `first_tracked_cmdlist_correlation=match` when a DRED node cmdList matches.
+- Preserved: DRED collection/breadcrumbs/RLE compaction, queue hooks, submit ring, device interface probes, QI observation, export forwarding.
+
+### Build / deploy
+
+- **Build**: successful, VS2022 BuildTools x64, `Built d3d12.dll` (246,272 bytes). Exports 18 incl. `D3D12CreateDevice`, `D3D12GetDebugInterface`.
+- **Deployed**: `C:\Program Files (x86)\Steam\steamapps\common\ForzaHorizon6\d3d12.dll` at **8:41:32 PM 2026-11-27**.
+- **Not deployed/pushed to git in this step?** Pending user crash test; code is in workspace.
+
+### Runtime counters / first-hit / correlation (pending next crash)
+
+- `cmdListCreate`, `cmdListCreate1`, `cmdListPatch`, `cmdListReset`, `cmdListSetPSO`, `cmdListTracked`, `execUntrackedSamples`: **TBD**.
+- `first_tracked_cmdlist` record: **TBD**.
+- Submit-ring correlation: **TBD**.
+- DRED pointer correlation: **TBD**.
+
+### Success criteria for next crash
+
+- **Outcome A**: first-hit create record shows D3D12Core cmdList pointer/vtable family (`vtMod=D3D12Core.dll`, `...0210` family) and pointer correlates with ExecuteCommandLists/DRED nodes. Opens PSO correlation path (after validating cmdList layout before patching).
+- **Outcome B**: `cmdListCreate=0 cmdListCreate1=0` while real D3D12Core cmdLists continue in ExecuteCommandLists/DRED. Establishes genuine public-slot visibility gap.
+
 ## Status
 
-- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. Draw-level DRED boundaries visible in most captures; some captures show BeginCommandList-stuck incomplete nodes.
-- **Confirmed**: tracking gap is systemic. Executed/DRED cmdLists are D3D12Core.dll objects (e.g. `vt=...0210 vtMod=D3D12Core.dll`, Reset/SetPSO in D3D12Core.dll), not intercepted by current hooks; `execUntrackedSamples` high, create/reset/setPSO near zero.
-- **Confirmed (20:10:27)**: With correct IIDs, Device6/8/10/11-14 are present and share device vtable `...D8F0` in D3D12Core.dll. Their `CreateCommandList[5]` and `CreateCommandList1[51]` slots point to our `d3d12.dll` hooks. FH6 still does not create real game cmdLists through these slots. The public device CreateCommandList/CreateCommandList1 path is ruled out for observed interfaces.
-- **Not confirmed**: actual cmdList creation/ownership path for D3D12Core cmdList vtable `...0210`; root cause; last incomplete draw is boundary only.
+- **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. DRED boundaries captured; not root cause.
+- **Confirmed**: executed/DRED cmdLists are D3D12Core.dll vtable `...0210` family, untracked by prior instrumentation.
+- **Confirmed**: prior `CreateCommandList` hook used wrong slot 5 (SetPrivateDataInterface). Prior public-path negative result is invalid for CreateCommandList.
+- **Not confirmed**: whether real cmdLists originate through public slot 12/51; root cause; any PSO/shader/resource correlation.
 
-## Next actionable steps
+## Remaining unknowns
 
-1. **Identify actual cmdList creation path (observation-first)**: determine how D3D12Core cmdList objects with vtable `...0210` are created. Candidates to verify with runtime evidence: internal D3D12Core creation not going through device vtable slots; command list creation via private/undocumented interface; command lists returned through another API/object. Do not add speculative hooks.
-2. **Durable first-hit evidence**: persist `cmdList.patch`/first-create details (cmdList ptr, vt, vtMod, Reset/SetPSO mods, initialPSO) to crash summary/log-once durable file so the single tracked creation is not lost to ring buffer.
-3. **Passive vtable correlation**: at capture, read-only dump key vtable slot owners for a DRED cmdList vtable (already partially logged: Reset/SetPSO) and compare with any patched cmdList vtable. If different vtable families, confirms separate creation class.
-4. **Only after creation path is verified**: add minimal interception, confirm counters/tracking rise, then correlate `last_pso -> PSO metadata/shaders` across captures.
+- Actual cmdList creation path (slot 12/51 vs internal). **This experiment is the discriminator.**
+- IID returned at creation for real FH6 cmdLists.
+- Whether returned objects are standard `ID3D12GraphicsCommandList` layout compatible with slot 10/25 observation.
+- Root cause of DEVICE_HUNG.
+
+## Constraints / guardrails
+
+- Preserve DRED/breadcrumbs/RLE. No GPU workload/rendering behavior changes. No NVAPI/D3D12Core patching. No speculative slot patching. No cmdList vtable patching until layout validated. No broad instrumentation expansion. One experiment, one answer.
