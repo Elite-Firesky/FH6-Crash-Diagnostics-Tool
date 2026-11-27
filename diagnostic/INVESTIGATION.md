@@ -356,13 +356,27 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - **Deployed**: `d3d12.dll` to FH6 game dir **9:21:27 PM 2026-11-27**.
 - **Changed files**: `diagnostic/fh6_proxy/d3d12_proxy.cpp`, `diagnostic/fh6_proxy/d3d12.dll`, `diagnostic/INVESTIGATION.md`.
 
-### Runtime validation - PENDING next crash
+### 21:36:31 runtime validation (CONFIRMED correlation, metadata gap)
 
-1. Submit-time snapshots survive subsequent Reset calls - **STRUCTURALLY GUARANTEED / RUNTIME PENDING**.
-2. DRED nodes resolve to historical submit with submit-time PSO - **PENDING**.
-3. Selected submission reported with confidence/ambiguity - **IMPLEMENTED / PENDING**.
-4. DRED breadcrumbs/RLE/context mapping unchanged - **CODE-UNCHANGED / PENDING runtime sanity**.
-5. No new instability/material crash-frequency change - **PENDING**.
+- Crash: nvlddmkm 153 21:36:23/23/31, App Error 21:36:33. `0x887A0006/0x887A0005`, `STACK_HASH 0xe7a0669b`, bucket `[HUNG] Frame::Apply|RenderMode::World|RenderOpaque|Track|Presentation11::TrackPresentation11::RenderModelInstances|Model Instances`, VRAM 3.44/7.65 GB.
+- Counters: `cmdListCreate=149 cmdListCreate1=0 cmdListPatch=104 cmdListReset=1363662 cmdListSetPSO=38600126 cmdListTracked=104 execUntrackedSamples=60 cl1Patched=1`.
+- **DRED node 60 (draw-boundary, key node)**: `cmdList=0000023543C99120` queue `000002349F207240`, `breadcrumbs=555 rawLast=230 incomplete=1`, last-completed `DrawIndexedInstanced(4)` idx 229, next-not-completed `DrawIndexedInstanced(4)` idx 230.
+  - `submit_correlation=found matches=4 selected=0 rule=most_recent_in_ring`
+  - **selected match[0]**: `exec=294506 qseq=279633 queue=000002349F207240 qpc=835122292289 batch=27 tracked=1 submit_pso=0000023646871440 submit_set=405985 submit_reset=13533 submit_lastSetPsoQpc=835122260281 submit_lastResetQpc=835121874088 submit_type=0`
+  - `submit_match[0] submit_pso_info=<not_found_in_pso_map>`
+  - Live state: `live_last_pso=0000000000000000 live_set_count=405985 live_reset_count=13534 ... live_lastResetQpc=835122313019 live_lastSetPsoQpc=835122260281`
+  - **Evidence snapshot survived Reset**: `submit_lastSetPsoQpc 835122260281 < submit qpc 835122292289 < live_lastResetQpc 835122313019`; selected submit_pso retained while live PSO cleared by reuse - **CONFIRMED**.
+- Other selected matches with non-null submit_pso (BeginCommandList-stuck nodes, secondary evidence): node 71 `0000023666A5DFA0`, 73 `00000236245711F0`, 74 `0000023555E0D920`, 76 `000002354F86B8B0`, 77 `000002355A555C50` - all survived later live Reset.
+- **Metadata gap**: selected PSO `0000023646871440` not in PSO map; map is fixed `kMaxPsoInfo=16384` with no eviction/new-entry insertion once full (code-confirmed in `StorePsoInfo`). PSO pointer appears in older submit matches of other nodes, confirming it is a real PSO object seen earlier.
+- **Ambiguity**: multiple matches reported; most recent selected by rule. Match[2] had different PSO with metadata, but it is not the selected submission - must not be confused.
+
+### Runtime validation status
+
+1. Submit-time snapshots survive subsequent Reset calls - **CONFIRMED** (node 60 and others).
+2. DRED nodes resolve to historical submit with submit-time PSO - **CONFIRMED for selected match rule**; ambiguity reported.
+3. Selected submission reported with confidence/ambiguity - **CONFIRMED**.
+4. DRED breadcrumbs/RLE/context mapping unchanged - **CONFIRMED** (node 60 draw boundary intact).
+5. No new instability/material crash-frequency change - **INCONCLUSIVE** (same DEVICE_HUNG signature).
 
 ## Status
 
@@ -370,10 +384,11 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 - **Confirmed**: slot-5 bug invalidated old public-path negative. Slot 12 corrected.
 - **Confirmed (Outcome A, 20:54:06)**: public CreateCommandList returns real D3D12Core DIRECT GCL/GCL7 cmdLists with same vtable as DRED (`...0210`).
 - **Confirmed (21:15:57)**: Reset/SetPSO hooks fire; tracked pointers correlate to ExecuteCommandLists/DRED. Live last_pso stale due post-submit Reset reuse.
-- **Implemented, pending validation**: submit-time PSO snapshots in ExecuteCommandLists ring; DRED reports submit-time PSO as primary correlation.
+- **Confirmed (21:36:31, Phase 3)**: submit-time PSO snapshot survived post-submit Reset. DRED draw-boundary node 60 selected submit_pso `0000023646871440` (`exec=294506`, `DrawIndexedInstanced(4)` idx 230). PSO metadata missing from map.
+- **Pending**: capture PSO metadata for selected submit_pso (PSO map cap/eviction gap).
 
 ## Remaining unknowns
 
-- Submit-time PSO for in-flight DRED cmdList in next crash.
-- PSO->shader/resource correlation after reliable PSO pointer capture.
+- Why selected submit_pso `0000023646871440` is missing from PSO map (map full/never recorded/other). Need PSO-map instrumentation or capture policy fix.
+- PSO->shader/resource correlation for the node 60 boundary PSO.
 - Root cause of DEVICE_HUNG.
