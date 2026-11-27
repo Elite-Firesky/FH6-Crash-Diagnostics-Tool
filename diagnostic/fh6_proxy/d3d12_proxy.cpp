@@ -389,7 +389,14 @@ static std::atomic<uint64_t> g_qiCalls{0};
 static std::atomic<uint64_t> g_qiNewIids{0};
 static std::unordered_map<void*, std::string> g_psoInfo;
 static SRWLOCK g_psoInfoLock = SRWLOCK_INIT;
-static const size_t kMaxPsoInfo = 16384;
+static const size_t kMaxPsoInfo = 65536;
+static std::atomic<uint64_t> g_psoStoreAttempts{0};
+static std::atomic<uint64_t> g_psoStoreSuccess{0};
+static std::atomic<uint64_t> g_psoStoreEmpty{0};
+static std::atomic<uint64_t> g_psoStoreMapFullEvict{0};
+static std::atomic<uint64_t> g_psoStoreUpdateExisting{0};
+static std::atomic<uint64_t> g_psoLookupHits{0};
+static std::atomic<uint64_t> g_psoLookupMisses{0};
 static OrigMap g_mCreateQueue, g_mGetRemovedReason, g_mExecuteCommandLists, g_mSignal, g_mWait;
 
 static std::atomic<uint64_t> g_execCount{0};
@@ -528,12 +535,27 @@ static bool ParseStreamPS(const uint8_t* s, size_t size, D3D12_SHADER_BYTECODE& 
 // ---- Hooks ----
 using PFN_CreateGPS = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
 static void StorePsoInfo(void* pso, const std::string& info) {
-    if (!pso || info.empty()) return;
+    if (!pso) return;
+    g_psoStoreAttempts.fetch_add(1, std::memory_order_relaxed);
+    if (info.empty()) { g_psoStoreEmpty.fetch_add(1, std::memory_order_relaxed); return; }
+    std::string rec = info;
+    char tail[64];
+    snprintf(tail, sizeof(tail), " pso=%p createQpc=%llu", pso, (unsigned long long)QpcNow());
+    rec += tail;
     AcquireSRWLockExclusive(&g_psoInfoLock);
-    if (g_psoInfo.size() < kMaxPsoInfo) g_psoInfo[pso] = info;
-    else {
-        auto it = g_psoInfo.find(pso);
-        if (it != g_psoInfo.end()) it->second = info;
+    auto it = g_psoInfo.find(pso);
+    if (it != g_psoInfo.end()) {
+        it->second = std::move(rec);
+        g_psoStoreUpdateExisting.fetch_add(1, std::memory_order_relaxed);
+    } else if (g_psoInfo.size() < kMaxPsoInfo) {
+        g_psoInfo.emplace(pso, std::move(rec));
+        g_psoStoreSuccess.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        auto ev = g_psoInfo.begin();
+        if (ev != g_psoInfo.end()) g_psoInfo.erase(ev);
+        g_psoInfo[pso] = std::move(rec);
+        g_psoStoreMapFullEvict.fetch_add(1, std::memory_order_relaxed);
+        g_psoStoreSuccess.fetch_add(1, std::memory_order_relaxed);
     }
     ReleaseSRWLockExclusive(&g_psoInfoLock);
 }
@@ -541,9 +563,15 @@ static std::string GetPsoInfo(void* pso) {
     if (!pso) return {};
     AcquireSRWLockShared(&g_psoInfoLock);
     auto it = g_psoInfo.find(pso);
-    std::string r = (it != g_psoInfo.end()) ? it->second : std::string{};
+    if (it != g_psoInfo.end()) {
+        std::string r = it->second;
+        ReleaseSRWLockShared(&g_psoInfoLock);
+        g_psoLookupHits.fetch_add(1, std::memory_order_relaxed);
+        return r;
+    }
     ReleaseSRWLockShared(&g_psoInfoLock);
-    return r;
+    g_psoLookupMisses.fetch_add(1, std::memory_order_relaxed);
+    return {};
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_CreateGPS(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
@@ -577,7 +605,8 @@ static HRESULT STDMETHODCALLTYPE Hook_CreatePS(ID3D12Device* self, const PsoStre
     if (!first.exchange(true)) Log("first call: CreatePipelineState(stream)");
     PFN_CreatePS o = (PFN_CreatePS)g_mCreatePS.Find(self);
     if (!o) { Log("CreatePipelineState: missing original for %p", (void*)*(void***)self); return E_FAIL; }
-    if (g_cfg.logPSO && desc && desc->pPipelineStateSubobjectStream && desc->SizeInBytes >= 24 && IsReadable(desc->pPipelineStateSubobjectStream, desc->SizeInBytes)) {
+    std::string info;
+    if (desc && desc->pPipelineStateSubobjectStream && desc->SizeInBytes >= 24 && IsReadable(desc->pPipelineStateSubobjectStream, desc->SizeInBytes)) {
         D3D12_SHADER_BYTECODE ps = {};
         bool found = false;
         char line[256];
@@ -586,19 +615,27 @@ static HRESULT STDMETHODCALLTYPE Hook_CreatePS(ID3D12Device* self, const PsoStre
             MaybeDumpShader("PS", ps);
             snprintf(line, sizeof line, "PSO[CreatePipelineState-stream] ps=%s:%zu stream=%zu", h.c_str(), (size_t)ps.BytecodeLength, (size_t)desc->SizeInBytes);
         } else {
-            snprintf(line, sizeof line, "PSO[CreatePipelineState-stream] stream=%zu (unparsed)", (size_t)desc->SizeInBytes);
+            snprintf(line, sizeof line, "PSO[CreatePipelineState-stream] stream=%zu (unparsed)", (size_t)(desc ? desc->SizeInBytes : 0));
         }
-        if (g_cfg.logPSO == 1) {
-            AcquireSRWLockExclusive(&g_seenPSOLock);
-            bool seen = !g_seenPSO.insert(line).second;
-            ReleaseSRWLockExclusive(&g_seenPSOLock);
-            if (!seen) Log("%s", line);
-        } else {
-            Log("%s", line);
+        info = line;
+        if (g_cfg.logPSO) {
+            if (g_cfg.logPSO == 1) {
+                AcquireSRWLockExclusive(&g_seenPSOLock);
+                bool seen = !g_seenPSO.insert(line).second;
+                ReleaseSRWLockExclusive(&g_seenPSOLock);
+                if (!seen) Log("%s", line);
+            } else {
+                Log("%s", line);
+            }
         }
+    } else {
+        char line[128];
+        snprintf(line, sizeof line, "PSO[CreatePipelineState-stream] stream=%zu", (size_t)(desc ? desc->SizeInBytes : 0));
+        info = line;
     }
     HRESULT hr = o(self, desc, riid, pp);
     if (FAILED(hr)) Log("CreatePipelineState FAILED 0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && pp && *pp) StorePsoInfo(*pp, info);
     return hr;
 }
 
@@ -608,15 +645,17 @@ static HRESULT STDMETHODCALLTYPE Hook_LoadGPS(void* self, LPCWSTR name, const D3
     if (!first.exchange(true)) Log("first call: LoadGraphicsPipeline");
     PFN_LoadGPS o = (PFN_LoadGPS)g_mLoadGPS.Find(self);
     if (!o) { Log("LoadGraphicsPipeline: missing original for %p", (void*)*(void***)self); return E_FAIL; }
+    std::string info;
     if (desc) {
         char n[128] = "?";
         if (name) WideCharToMultiByte(CP_UTF8, 0, name, -1, n, sizeof n, nullptr, nullptr);
         char where[160];
         snprintf(where, sizeof where, "LoadGraphicsPipeline:%s", n);
-        LogGraphicsDesc(where, desc);
+        info = LogGraphicsDesc(where, desc);
     }
     HRESULT hr = o(self, name, desc, riid, pp);
     if (FAILED(hr)) Log("LoadGraphicsPipeline FAILED 0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && pp && *pp) StorePsoInfo(*pp, info);
     return hr;
 }
 
@@ -626,15 +665,17 @@ static HRESULT STDMETHODCALLTYPE Hook_LoadCPS(void* self, LPCWSTR name, const D3
     if (!first.exchange(true)) Log("first call: LoadComputePipeline");
     PFN_LoadCPS o = (PFN_LoadCPS)g_mLoadCPS.Find(self);
     if (!o) { Log("LoadComputePipeline: missing original for %p", (void*)*(void***)self); return E_FAIL; }
+    std::string info;
     if (desc) {
         char n[128] = "?";
         if (name) WideCharToMultiByte(CP_UTF8, 0, name, -1, n, sizeof n, nullptr, nullptr);
         char where[160];
         snprintf(where, sizeof where, "LoadComputePipeline:%s", n);
-        LogComputeDesc(where, desc);
+        info = LogComputeDesc(where, desc);
     }
     HRESULT hr = o(self, name, desc, riid, pp);
     if (FAILED(hr)) Log("LoadComputePipeline FAILED 0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && pp && *pp) StorePsoInfo(*pp, info);
     return hr;
 }
 
@@ -805,8 +846,8 @@ static void LogCmdListSubmitCorrelation(DredBudget& budget, UINT nodeIdx, void* 
             (unsigned long long)s.submitLastSetPsoQpc, (unsigned long long)s.submitLastResetQpc, s.submitType);
         if (s.submitTracked && s.submitPso) {
             std::string psoInfo = GetPsoInfo(s.submitPso);
-            if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] submit_pso_info=%s", nodeIdx, cmdList, (unsigned)i, psoInfo.c_str());
-            else DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] submit_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList, (unsigned)i);
+            if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] submit_pso_lookup=hit submit_pso_info=%s", nodeIdx, cmdList, (unsigned)i, psoInfo.c_str());
+            else DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_match[%u] submit_pso_lookup=miss submit_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList, (unsigned)i);
         }
     }
     if (matchCount > 4) DredLogf(budget, "DRED_AB1[%u] cmdList=%p submit_matches_omitted=%u ambiguity=additional_matches_not_reported", nodeIdx, cmdList, (unsigned)(matchCount - 4));
@@ -855,8 +896,8 @@ static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) 
         nodeIdx, cmdList, st.lastPSO, (unsigned long long)st.setCount, (unsigned long long)st.resetCount,
         st.type, st.riid[0] ? st.riid : "unavailable",
         (unsigned long long)st.createQpc, (unsigned long long)st.lastResetQpc, (unsigned long long)st.lastSetPsoQpc, st.vtable);
-    if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_info=%s", nodeIdx, cmdList, psoInfo.c_str());
-    else if (st.lastPSO) DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList);
+    if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_lookup=hit live_pso_info=%s", nodeIdx, cmdList, psoInfo.c_str());
+    else if (st.lastPSO) DredLogf(budget, "DRED_AB1[%u] cmdList=%p live_pso_lookup=miss live_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList);
 }
 
 
@@ -1045,7 +1086,11 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
     AcquireSRWLockShared(&g_cmdListStateLock);
     cmdListTracked = g_cmdListState.size();
     ReleaseSRWLockShared(&g_cmdListStateLock);
-    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu cl1Patched=%u qiCalls=%llu qiNewIids=%llu",
+    size_t psoMapSize = 0;
+    AcquireSRWLockShared(&g_psoInfoLock);
+    psoMapSize = g_psoInfo.size();
+    ReleaseSRWLockShared(&g_psoInfoLock);
+    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu cl1Patched=%u qiCalls=%llu qiNewIids=%llu psoMap=%llu psoStoreAttempts=%llu psoStoreSuccess=%llu psoStoreUpdate=%llu psoStoreEmpty=%llu psoMapFullEvict=%llu psoLookupHits=%llu psoLookupMisses=%llu",
         (unsigned long)reason,
         (unsigned long long)g_execCount.load(std::memory_order_relaxed),
         (unsigned long long)g_lastExecSubmitQpc.load(std::memory_order_relaxed),
@@ -1059,7 +1104,15 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed),
         (unsigned)(g_patchCL1First.load(std::memory_order_relaxed) ? 1u : 0u),
         (unsigned long long)g_qiCalls.load(std::memory_order_relaxed),
-        (unsigned long long)g_qiNewIids.load(std::memory_order_relaxed));
+        (unsigned long long)g_qiNewIids.load(std::memory_order_relaxed),
+        (unsigned long long)psoMapSize,
+        (unsigned long long)g_psoStoreAttempts.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreSuccess.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreUpdateExisting.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreEmpty.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreMapFullEvict.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoLookupHits.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoLookupMisses.load(std::memory_order_relaxed));
 
     Log("device.install %s", g_installSummary[0] ? g_installSummary : "(not_set)");
     {
@@ -1392,11 +1445,11 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         wcsncat_s(sumPath, L"d3d12_crash_summaries.log", _TRUNCATE);
         HANDLE hf = CreateFileW(sumPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf != INVALID_HANDLE_VALUE) {
-            char line[1024];
+            char line[1536];
             SYSTEMTIME st{};
             GetLocalTime(&st);
             int n = snprintf(line, sizeof(line),
-                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] reason=0x%08lx exec=%llu lastExecQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu cl1Patched=%u qiCalls=%llu qiNewIids=%llu\r\n",
+                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] reason=0x%08lx exec=%llu lastExecQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu cl1Patched=%u qiCalls=%llu qiNewIids=%llu psoMap=%llu psoStoreAttempts=%llu psoStoreSuccess=%llu psoStoreUpdate=%llu psoStoreEmpty=%llu psoMapFullEvict=%llu psoLookupHits=%llu psoLookupMisses=%llu\r\n",
                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
                 (unsigned long)reason,
                 (unsigned long long)g_execCount.load(std::memory_order_relaxed),
@@ -1411,7 +1464,15 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
                 (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed),
         (unsigned)(g_patchCL1First.load(std::memory_order_relaxed) ? 1u : 0u),
         (unsigned long long)g_qiCalls.load(std::memory_order_relaxed),
-        (unsigned long long)g_qiNewIids.load(std::memory_order_relaxed));
+        (unsigned long long)g_qiNewIids.load(std::memory_order_relaxed),
+        (unsigned long long)psoMapSize,
+        (unsigned long long)g_psoStoreAttempts.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreSuccess.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreUpdateExisting.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreEmpty.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoStoreMapFullEvict.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoLookupHits.load(std::memory_order_relaxed),
+        (unsigned long long)g_psoLookupMisses.load(std::memory_order_relaxed));
             if (n > 0) { DWORD wr = 0; WriteFile(hf, line, (DWORD)n, &wr, nullptr); }
             if (g_installSummary[0]) {
                 char line2[1280];
@@ -1878,7 +1939,7 @@ static void PatchDeviceVtable(void** vt, int level) {
     Patch(vt, kDev_CreateComputePipelineState, (void*)Hook_CreateCPS, g_mCreateCPS);
     Patch(vt, kDev_GetDeviceRemovedReason, (void*)Hook_GetDeviceRemovedReason, g_mGetRemovedReason);
     if (level >= 1 && g_cfg.hookLibraries) Patch(vt, kDev_CreatePipelineLibrary, (void*)Hook_CreateLib, g_mCreateLib);
-    if (level >= 2 && g_cfg.hookStreams) Patch(vt, kDev_CreatePipelineState, (void*)Hook_CreatePS, g_mCreatePS);
+    if (level >= 2) Patch(vt, kDev_CreatePipelineState, (void*)Hook_CreatePS, g_mCreatePS);
 }
 static void InstallDeviceHooks(IUnknown* unk) {
     ID3D12Device* dev = nullptr;

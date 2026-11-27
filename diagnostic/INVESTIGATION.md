@@ -378,17 +378,60 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 4. DRED breadcrumbs/RLE/context mapping unchanged - **CONFIRMED** (node 60 draw boundary intact).
 5. No new instability/material crash-frequency change - **INCONCLUSIVE** (same DEVICE_HUNG signature).
 
+## Phase 4A - PSO metadata reliability (deployed, pending crash validation)
+
+### Code-path audit (CONFIRMED)
+
+- **PSO creation hooks installed**: `CreateGraphicsPipelineState` (Device slot 10), `CreateComputePipelineState` (slot 11), `CreatePipelineState` stream (Device2 slot 47, now patched whenever level>=2), `LoadGraphicsPipeline`/`LoadComputePipeline` (PipelineLibrary). DXR state objects not hooked - different object type.
+- **Pre-fix gaps (CONFIRMED)**:
+  1. `g_psoInfo` cap 16384, `StorePsoInfo` silently dropped new entries when full (only updated existing). No counters.
+  2. `Hook_CreatePS` (stream) did not call `StorePsoInfo`; also not patched when `hookStreams=0` (default).
+  3. `Hook_LoadGPS`/`Hook_LoadCPS` did not call `StorePsoInfo`.
+  4. No observability: no store/lookup/miss/map-size counters.
+- **21:36:31 selected miss**: node 60 `submit_pso=0000023646871440` -> `<not_found_in_pso_map>`. Same pointer appeared in older submit matches of nodes 61/72, confirming real PSO seen earlier in session. Exact runtime cause **UNKNOWN** (no counters in that build); consistent with map-full drop and/or pre-fix stream/load gaps.
+
+### Implementation (minimal)
+
+- `g_psoInfo` cap raised to 65536 (bounded). When full: evict one arbitrary entry, insert new, increment `psoMapFullEvict`. Update-existing tracked separately.
+- Counters: `psoStoreAttempts`, `psoStoreSuccess`, `psoStoreUpdateExisting`, `psoStoreEmpty`, `psoMapFullEvict`, `psoLookupHits`, `psoLookupMisses`. Emitted in DEVICE_REMOVED log and crash summary.
+- `StorePsoInfo` appends `pso=<ptr> createQpc=<qpc>`.
+- `Hook_CreatePS` always patched at Device2+; stores minimal metadata on success even when verbose logging gated.
+- `Hook_LoadGPS`/`Hook_LoadCPS` store metadata on success.
+- DRED submit/live PSO info lines include `submit_pso_lookup=hit/miss`.
+
+### Known limitations / risks
+
+- PSO pointer reuse after destruction can cause stale metadata association; createQpc helps diagnose, but no Release hook (deliberate). **UNRESOLVED risk**.
+- `PipelineLibrary1::LoadPipeline` (stream) not hooked - possible gap, **UNKNOWN** if used by FH6.
+- Arbitrary eviction over 65536 can evict needed PSO; counter will show it.
+- `GetPsoInfo` increments global lookup counters per call (includes DRED/report lookups).
+
+### Build / deploy
+
+- **Build**: VS2022 BuildTools x64, clean (preexisting macro warnings only).
+- **Deployed**: FH6 game dir **9:45:44 PM 2026-11-27**.
+- **Changed files**: `diagnostic/fh6_proxy/d3d12_proxy.cpp`, `diagnostic/fh6_proxy/d3d12.dll`, `diagnostic/INVESTIGATION.md`.
+
+### Runtime validation - PENDING next crash
+
+1. Selected submit PSO pointer resolves to metadata (`submit_pso_lookup=hit`) - **PENDING**.
+2. PSO map counters explain any remaining miss - **PENDING**.
+3. Metadata corresponds to correct PSO creation event (pointer+createQpc sanity) - **PENDING**.
+4. DRED-to-submit correlation remains intact - **PENDING**.
+5. No material instrumentation regression - **PENDING**.
+
 ## Status
 
 - **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG`, nvlddmkm 153, VRAM not exhausted. DRED boundaries captured; not root cause.
 - **Confirmed**: slot-5 bug invalidated old public-path negative. Slot 12 corrected.
 - **Confirmed (Outcome A, 20:54:06)**: public CreateCommandList returns real D3D12Core DIRECT GCL/GCL7 cmdLists with same vtable as DRED (`...0210`).
 - **Confirmed (21:15:57)**: Reset/SetPSO hooks fire; tracked pointers correlate to ExecuteCommandLists/DRED. Live last_pso stale due post-submit Reset reuse.
-- **Confirmed (21:36:31, Phase 3)**: submit-time PSO snapshot survived post-submit Reset. DRED draw-boundary node 60 selected submit_pso `0000023646871440` (`exec=294506`, `DrawIndexedInstanced(4)` idx 230). PSO metadata missing from map.
-- **Pending**: capture PSO metadata for selected submit_pso (PSO map cap/eviction gap).
+- **Confirmed (21:36:31, Phase 3)**: submit-time PSO snapshot survived post-submit Reset. DRED draw-boundary node 60 selected submit_pso `0000023646871440` (`exec=294506`, `DrawIndexedInstanced(4)` idx 230). Metadata missing from map.
+- **Deployed (Phase 4A, pending validation)**: PSO map instrumentation + bounded retention + stream/load PSO metadata capture fixes.
 
 ## Remaining unknowns
 
-- Why selected submit_pso `0000023646871440` is missing from PSO map (map full/never recorded/other). Need PSO-map instrumentation or capture policy fix.
-- PSO->shader/resource correlation for the node 60 boundary PSO.
+- Runtime cause of 21:36:31 selected PSO metadata miss - counters will clarify on next crash.
+- PSO->shader/resource correlation for DRED draw-boundary PSO once metadata resolves.
+- PSO pointer reuse/lifetime false-association risk.
 - Root cause of DEVICE_HUNG.
