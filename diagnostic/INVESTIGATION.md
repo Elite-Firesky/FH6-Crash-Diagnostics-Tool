@@ -230,10 +230,13 @@ Buckets seen so far: `FocusCarCubemap|Track|Presentation11::TrackPresentation11:
 
 - **Confirmed**: repeated `DXGI_ERROR_DEVICE_HUNG` with nvlddmkm 153, VRAM not exhausted. Buckets implicate Track render passes (`Model Instances ATC`, `ProceduralUseZPrepass`, `Model Instances`).
 - **Confirmed**: draw-level DRED boundaries visible. 18:14:23 capture: node 95, `ProceduralUseZPrepass`, `next-not-completed idx=299 DrawIndexedInstanced(4)`, exec 308105/qseq 285702.
-- **Not confirmed**: PSO/shader/resource state at the in-flight draw. `pso_state=not_tracked` persists for all incomplete nodes even with CreateCommandList1 hook deployed. `DRED_PF1 vaddr=0x0`.
-- **Next actionable steps**:
-  1. **Diagnose tracking gap**: added DEVICE_REMOVED counters (`cmdListCreate/Create1/Patch/Reset/SetPSO/cmdListTracked`) in rebuilt DLL. Next capture will show whether our command-list hooks fire at all. If counts are zero, hook install/target is wrong or uses an unhooked creation path; if nonzero, the specific in-flight cmdList may come from an unpatched path.
-  2. **If hooks not firing**: verify actual command-list creation interfaces used by FH6/D3D12Core 1.619.2.0 (e.g. Device4 CreateCommandList1 on a different vtable, or other factory path). Inspect vtable slots at runtime before adding more hooks.
-  3. **If hooks firing but cmdList missing**: log a small sample of tracked cmdList pointers and compare against DRED cmdList pointers; consider also hooking `CreateCommandAllocator`/list reuse patterns only if evidence points there.
-  4. **PSO correlation once tracked**: add bounded PSO pointer -> creation-info map so capture can report shader hashes/desc for last_pso.
-  5. **Cross-capture**: 4 captures now span `Model Instances ATC`, `ProceduralUseZPrepass`, `Model Instances`, `ProceduralUseZPrepass`. Still no single-PSO evidence; keep conclusions boundary-level only.
+- **Not confirmed**: PSO/shader/resource state at the in-flight draw. `pso_state=not_tracked` persists for all incomplete nodes in 18:14:23 despite CreateCommandList/CreateCommandList1 hooks deployed. `DRED_PF1 vaddr=0x0`.
+- **Strategy (per user direction)**: stop treating each crash as isolated; maximize info per capture and correlate across captures for a common failure mechanism. Last incomplete draw is a boundary, not proof of root cause.
+
+## Next actionable steps
+
+1. **Close PSO tracking gap with evidence (priority)**: new DEVICE_REMOVED counters log `cmdListCreate/Create1/Patch/Reset/SetPSO/cmdListTracked/execUntrackedSamples`. First-hit logs confirm whether CreateCommandList/CreateCommandList1/Reset/SetPipelineState hooks fire. On capture, not-tracked DRED nodes now dump `tracked_total` and up to 8 tracked cmdList samples. Use this to determine if hooks never fire, fire but miss the specific cmdLists, or track different objects than DRED reports.
+2. **PSO metadata correlation**: PSO pointer->desc map (bounded 16k) stores graphics/compute PSO info at creation; capture logs `last_pso_info` when last_pso is known. If last_pso resolves, compare shader hashes/desc across captures.
+3. **Cross-capture commonality**: append-only `d3d12_crash_summaries.log` written per capture next to proxy log. Compare incomplete-node pass/context, op, queue, submit, last_pso (once tracked), shader hashes, and bucket across all captures before attributing to a specific draw.
+4. **Max info per failure**: keep RLE compaction, budget prioritization, submit correlation, and persistent summary. Avoid rebuild-per-hypothesis; add only evidence-driven, low-overhead instrumentation.
+5. **If tracking still misses**: inspect actual command-list creation/ownership paths on FH6/D3D12Core 1.619.2.0 at runtime (QI/wrapping/external lists) before adding more hooks. Do not guess vtable slots.

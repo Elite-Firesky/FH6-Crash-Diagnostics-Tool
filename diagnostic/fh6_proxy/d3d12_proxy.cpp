@@ -179,9 +179,8 @@ static std::string ShaderTag(const char* stage, const D3D12_SHADER_BYTECODE& bc)
     return std::string(buf);
 }
 
-static void LogGraphicsDesc(const char* where, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d) {
-    if (!g_cfg.logPSO || !d) return;
-
+static std::string LogGraphicsDesc(const char* where, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d) {
+    if (!d) return {};
     std::string vs = ShaderTag("VS", d->VS);
     std::string ps = ShaderTag("PS", d->PS);
     std::string ds = ShaderTag("DS", d->DS);
@@ -200,9 +199,8 @@ static void LogGraphicsDesc(const char* where, const D3D12_GRAPHICS_PIPELINE_STA
         d->SampleDesc.Count, d->SampleDesc.Quality, d->NodeMask, (unsigned long long)d->Flags,
         vs.c_str(), ps.c_str(), ds.c_str(), hs.c_str(), gs.c_str());
 
+    if (!g_cfg.logPSO) return line;
     if (g_cfg.logPSO == 1) {
-        std::string key = line;
-        // dedupe by shader+format signature, ignore 'where' to reduce noise
         char keyBuf[1024];
         snprintf(keyBuf, sizeof keyBuf, "topo=%s rtv=%u[%s] dsv=%d samp=%u,%u flags=0x%llx %s %s %s %s %s",
             TopologyName(d->PrimitiveTopologyType), d->NumRenderTargets, rt, (int)d->DSVFormat,
@@ -211,27 +209,30 @@ static void LogGraphicsDesc(const char* where, const D3D12_GRAPHICS_PIPELINE_STA
         AcquireSRWLockExclusive(&g_seenPSOLock);
         bool seen = !g_seenPSO.insert(keyBuf).second;
         ReleaseSRWLockExclusive(&g_seenPSOLock);
-        if (seen) return;
+        if (seen) return line;
     }
 
     Log("%s", line);
+    return line;
 }
 
-static void LogComputeDesc(const char* where, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d) {
-    if (!g_cfg.logPSO || !d) return;
+static std::string LogComputeDesc(const char* where, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d) {
+    if (!d) return {};
     std::string cs = ShaderTag("CS", d->CS);
     char line[512];
     snprintf(line, sizeof line, "CPSO[%s] node=%u flags=0x%llx %s",
         where, d->NodeMask, (unsigned long long)d->Flags, cs.c_str());
+    if (!g_cfg.logPSO) return line;
     if (g_cfg.logPSO == 1) {
         char keyBuf[512];
         snprintf(keyBuf, sizeof keyBuf, "CPSO node=%u flags=0x%llx %s", d->NodeMask, (unsigned long long)d->Flags, cs.c_str());
         AcquireSRWLockExclusive(&g_seenPSOLock);
         bool seen = !g_seenPSO.insert(keyBuf).second;
         ReleaseSRWLockExclusive(&g_seenPSOLock);
-        if (seen) return;
+        if (seen) return line;
     }
     Log("%s", line);
+    return line;
 }
 
 // ---- Vtable patching ----
@@ -337,6 +338,15 @@ static std::atomic<uint64_t> g_cmdListCreate1Hits{0};
 static std::atomic<uint64_t> g_cmdListPatchHits{0};
 static std::atomic<uint64_t> g_cmdListResetHits{0};
 static std::atomic<uint64_t> g_cmdListSetPsoHits{0};
+static std::atomic<bool> g_cmdListCreateFirst{false};
+static std::atomic<bool> g_cmdListCreate1First{false};
+static std::atomic<bool> g_cmdListResetFirst{false};
+static std::atomic<bool> g_cmdListSetPsoFirst{false};
+static std::atomic<uint64_t> g_execUntrackedCmdListSamples{0};
+static std::atomic<bool> g_patchCL1First{false};
+static std::unordered_map<void*, std::string> g_psoInfo;
+static SRWLOCK g_psoInfoLock = SRWLOCK_INIT;
+static const size_t kMaxPsoInfo = 16384;
 static OrigMap g_mCreateQueue, g_mGetRemovedReason, g_mExecuteCommandLists, g_mSignal, g_mWait;
 
 static std::atomic<uint64_t> g_execCount{0};
@@ -443,14 +453,34 @@ static bool ParseStreamPS(const uint8_t* s, size_t size, D3D12_SHADER_BYTECODE& 
 
 // ---- Hooks ----
 using PFN_CreateGPS = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
+static void StorePsoInfo(void* pso, const std::string& info) {
+    if (!pso || info.empty()) return;
+    AcquireSRWLockExclusive(&g_psoInfoLock);
+    if (g_psoInfo.size() < kMaxPsoInfo) g_psoInfo[pso] = info;
+    else {
+        auto it = g_psoInfo.find(pso);
+        if (it != g_psoInfo.end()) it->second = info;
+    }
+    ReleaseSRWLockExclusive(&g_psoInfoLock);
+}
+static std::string GetPsoInfo(void* pso) {
+    if (!pso) return {};
+    AcquireSRWLockShared(&g_psoInfoLock);
+    auto it = g_psoInfo.find(pso);
+    std::string r = (it != g_psoInfo.end()) ? it->second : std::string{};
+    ReleaseSRWLockShared(&g_psoInfoLock);
+    return r;
+}
+
 static HRESULT STDMETHODCALLTYPE Hook_CreateGPS(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
     static std::atomic<bool> first{false};
     if (!first.exchange(true)) Log("first call: CreateGraphicsPipelineState");
     PFN_CreateGPS o = (PFN_CreateGPS)g_mCreateGPS.Find(self);
     if (!o) { Log("CreateGraphicsPipelineState: missing original for %p", (void*)*(void***)self); return E_FAIL; }
-    if (desc) LogGraphicsDesc("CreateGraphicsPipelineState", desc);
+    std::string info = desc ? LogGraphicsDesc("CreateGraphicsPipelineState", desc) : std::string{};
     HRESULT hr = o(self, desc, riid, pp);
     if (FAILED(hr)) Log("CreateGraphicsPipelineState FAILED 0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && pp && *pp) StorePsoInfo(*pp, info);
     return hr;
 }
 
@@ -460,9 +490,10 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCPS(ID3D12Device* self, const D3D12_
     if (!first.exchange(true)) Log("first call: CreateComputePipelineState");
     PFN_CreateCPS o = (PFN_CreateCPS)g_mCreateCPS.Find(self);
     if (!o) { Log("CreateComputePipelineState: missing original for %p", (void*)*(void***)self); return E_FAIL; }
-    if (desc) LogComputeDesc("CreateComputePipelineState", desc);
+    std::string info = desc ? LogComputeDesc("CreateComputePipelineState", desc) : std::string{};
     HRESULT hr = o(self, desc, riid, pp);
     if (FAILED(hr)) Log("CreateComputePipelineState FAILED 0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && pp && *pp) StorePsoInfo(*pp, info);
     return hr;
 }
 
@@ -658,14 +689,30 @@ static void LogCmdListPsoState(DredBudget& budget, UINT nodeIdx, void* cmdList) 
     if (!cmdList) return;
     AcquireSRWLockShared(&g_cmdListStateLock);
     auto it = g_cmdListState.find(cmdList);
+    CmdListState st = it->second;
     if (it == g_cmdListState.end()) {
+        size_t tracked = g_cmdListState.size();
+        struct Sample { void* cl; void* pso; uint64_t set; uint64_t reset; };
+        Sample samples[8] = {};
+        size_t sc = 0;
+        for (auto& kv : g_cmdListState) {
+            if (sc >= 8) break;
+            samples[sc].cl = kv.first; samples[sc].pso = kv.second.lastPSO; samples[sc].set = kv.second.setCount; samples[sc].reset = kv.second.resetCount; sc++;
+        }
         ReleaseSRWLockShared(&g_cmdListStateLock);
-        DredLogf(budget, "DRED_AB1[%u] cmdList=%p pso_state=not_tracked", nodeIdx, cmdList);
+        DredLogf(budget, "DRED_AB1[%u] cmdList=%p pso_state=not_tracked tracked_total=%llu", nodeIdx, cmdList, (unsigned long long)tracked);
+        static bool dumpedSamples = false;
+        if (!dumpedSamples) {
+            dumpedSamples = true;
+            for (size_t si = 0; si < sc; si++) DredLogf(budget, "DRED_AB1[%u] tracked_sample[%llu] cmdList=%p last_pso=%p set=%llu reset=%llu", nodeIdx, (unsigned long long)si, samples[si].cl, samples[si].pso, (unsigned long long)samples[si].set, (unsigned long long)samples[si].reset);
+        }
         return;
     }
-    CmdListState st = it->second;
     ReleaseSRWLockShared(&g_cmdListStateLock);
+    std::string psoInfo = GetPsoInfo(st.lastPSO);
     DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso=%p set_count=%llu reset_count=%llu", nodeIdx, cmdList, st.lastPSO, (unsigned long long)st.setCount, (unsigned long long)st.resetCount);
+    if (!psoInfo.empty()) DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso_info=%s", nodeIdx, cmdList, psoInfo.c_str());
+    else if (st.lastPSO) DredLogf(budget, "DRED_AB1[%u] cmdList=%p last_pso_info=<not_found_in_pso_map>", nodeIdx, cmdList);
 }
 
 
@@ -854,7 +901,7 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
     AcquireSRWLockShared(&g_cmdListStateLock);
     cmdListTracked = g_cmdListState.size();
     ReleaseSRWLockShared(&g_cmdListStateLock);
-    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu",
+    Log("DEVICE_REMOVED reason=0x%08lx ExecuteCommandLists=%llu lastExecSubmitQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu",
         (unsigned long)reason,
         (unsigned long long)g_execCount.load(std::memory_order_relaxed),
         (unsigned long long)g_lastExecSubmitQpc.load(std::memory_order_relaxed),
@@ -864,7 +911,8 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         (unsigned long long)g_cmdListPatchHits.load(std::memory_order_relaxed),
         (unsigned long long)g_cmdListResetHits.load(std::memory_order_relaxed),
         (unsigned long long)g_cmdListSetPsoHits.load(std::memory_order_relaxed),
-        (unsigned long long)cmdListTracked);
+        (unsigned long long)cmdListTracked,
+        (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed));
 
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1), (void**)&dred1)) && dred1) {
@@ -1088,6 +1136,39 @@ static void CaptureDred(ID3D12Device* dev, HRESULT reason) {
         Log("DRED: ID3D12DeviceRemovedExtendedData1 not available");
     }
 
+    // Persistent cross-capture summary (append-only, small)
+    {
+        wchar_t sumPath[MAX_PATH] = {}; 
+        wcsncpy_s(sumPath, g_logPath, _TRUNCATE);
+        wchar_t* slash = wcsrchr(sumPath, L'\\');
+        wchar_t* fslash = wcsrchr(sumPath, L'/');
+        wchar_t* sep = slash > fslash ? slash : fslash;
+        if (sep) *(sep + 1) = L'\0'; else sumPath[0] = L'\0';
+        wcsncat_s(sumPath, L"d3d12_crash_summaries.log", _TRUNCATE);
+        HANDLE hf = CreateFileW(sumPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            char line[1024];
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            int n = snprintf(line, sizeof(line),
+                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] reason=0x%08lx exec=%llu lastExecQpc=%llu qpc=%llu cmdListCreate=%llu cmdListCreate1=%llu cmdListPatch=%llu cmdListReset=%llu cmdListSetPSO=%llu cmdListTracked=%llu execUntrackedSamples=%llu\r\n",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                (unsigned long)reason,
+                (unsigned long long)g_execCount.load(std::memory_order_relaxed),
+                (unsigned long long)g_lastExecSubmitQpc.load(std::memory_order_relaxed),
+                (unsigned long long)QpcNow(),
+                (unsigned long long)g_cmdListCreateHits.load(std::memory_order_relaxed),
+                (unsigned long long)g_cmdListCreate1Hits.load(std::memory_order_relaxed),
+                (unsigned long long)g_cmdListPatchHits.load(std::memory_order_relaxed),
+                (unsigned long long)g_cmdListResetHits.load(std::memory_order_relaxed),
+                (unsigned long long)g_cmdListSetPsoHits.load(std::memory_order_relaxed),
+                (unsigned long long)cmdListTracked,
+                (unsigned long long)g_execUntrackedCmdListSamples.load(std::memory_order_relaxed));
+            if (n > 0) { DWORD wr = 0; WriteFile(hf, line, (DWORD)n, &wr, nullptr); }
+            CloseHandle(hf);
+        }
+    }
+
     FlushLog();
 }
 using PFN_CLReset = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
@@ -1100,7 +1181,9 @@ static HRESULT STDMETHODCALLTYPE Hook_CLReset(ID3D12GraphicsCommandList* self, I
         st.lastPSO = (void*)pso;
         st.resetCount++;
         g_cmdListResetHits.fetch_add(1, std::memory_order_relaxed);
+        bool first=false; bool e=false; first = g_cmdListResetFirst.compare_exchange_strong(e,true);
         ReleaseSRWLockExclusive(&g_cmdListStateLock);
+        if (first) Log("cmdList: first Reset hit cmdList=%p pso=%p", (void*)self, (void*)pso);
     }
     return o(self, alloc, pso);
 }
@@ -1115,7 +1198,9 @@ static void STDMETHODCALLTYPE Hook_CLSetPipelineState(ID3D12GraphicsCommandList*
         st.lastPSO = (void*)pso;
         st.setCount++;
         g_cmdListSetPsoHits.fetch_add(1, std::memory_order_relaxed);
+        bool first=false; bool e=false; first = g_cmdListSetPsoFirst.compare_exchange_strong(e,true);
         ReleaseSRWLockExclusive(&g_cmdListStateLock);
+        if (first) Log("cmdList: first SetPipelineState hit cmdList=%p pso=%p", (void*)self, (void*)pso);
     }
     o(self, pso);
 }
@@ -1131,6 +1216,16 @@ static void STDMETHODCALLTYPE Hook_ExecuteCommandLists(ID3D12CommandQueue* self,
     uint64_t qseq = qm ? qm->seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     int qtype = qm ? qm->type.load(std::memory_order_relaxed) : -1;
     RecordCmdListSubmits(self, n, qseq, submitQpc, num, lists);
+    if ((n % 256) == 0 && lists && num > 0) {
+        AcquireSRWLockShared(&g_cmdListStateLock);
+        for (UINT i = 0; i < num; i++) {
+            void* cl = (void*)lists[i];
+            if (cl && g_cmdListState.find(cl) == g_cmdListState.end()) {
+                g_execUntrackedCmdListSamples.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        ReleaseSRWLockShared(&g_cmdListStateLock);
+    }
     uint64_t lastHb = g_lastHeartbeatTick.load(std::memory_order_relaxed);
     bool shouldLog = (nowMs - lastHb >= 5000 && g_lastHeartbeatTick.compare_exchange_strong(lastHb, nowMs)) || (n <= 20) || ((n % 500) == 0);
     if (shouldLog) {
@@ -1216,6 +1311,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateCommandList1(ID3D12Device* self, UIN
     if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
         // CreateCommandList1 creates a closed list with no initial PSO; Reset will set it.
         g_cmdListCreate1Hits.fetch_add(1, std::memory_order_relaxed);
+        { bool e=false; if (g_cmdListCreate1First.compare_exchange_strong(e,true)) Log("cmdList: first CreateCommandList1 hit cmdList=%p", *ppCommandList); }
         PatchCommandList((ID3D12CommandList*)*ppCommandList, nullptr);
     }
     return hr;
@@ -1269,7 +1365,10 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateLib(ID3D12Device* self, const void* 
 static void PatchDeviceVtable(void** vt, int level) {
     Patch(vt, kDev_CreateCommandQueue, (void*)Hook_CreateCommandQueue, g_mCreateQueue);
     Patch(vt, kDev_CreateCommandList, (void*)Hook_CreateCommandList, g_mCreateCommandList);
-    if (level >= 4) Patch(vt, kDev4_CreateCommandList1, (void*)Hook_CreateCommandList1, g_mCreateCommandList1);
+    if (level >= 4) {
+        Patch(vt, kDev4_CreateCommandList1, (void*)Hook_CreateCommandList1, g_mCreateCommandList1);
+        bool e=false; if (g_patchCL1First.compare_exchange_strong(e,true)) Log("device: patched CreateCommandList1 slot=%d level=%d vt=%p", kDev4_CreateCommandList1, level, (void*)vt);
+    }
     Patch(vt, kDev_CreateGraphicsPipelineState, (void*)Hook_CreateGPS, g_mCreateGPS);
     Patch(vt, kDev_CreateComputePipelineState, (void*)Hook_CreateCPS, g_mCreateCPS);
     Patch(vt, kDev_GetDeviceRemovedReason, (void*)Hook_GetDeviceRemovedReason, g_mGetRemovedReason);
